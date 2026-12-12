@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Keep the full canvas in the JUCE drawable bounds. -->
+  <rect x="0" y="0" width="1024" height="1024" fill="#000000" fill-opacity="0"/>
+  <defs>
+    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="206" y1="126" x2="817" y2="900">
+      <stop offset="0" stop-color="#29494a"/>
+      <stop offset=".53" stop-color="#1b3237"/>
+      <stop offset="1" stop-color="#122229"/>
+    </linearGradient>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="155" y1="135" x2="836" y2="892">
+      <stop offset="0" stop-color="#618985"/>
+      <stop offset=".56" stop-color="#345351"/>
+      <stop offset="1" stop-color="#132529"/>
+    </linearGradient>
+    <linearGradient id="loop" gradientUnits="userSpaceOnUse" x1="293" y1="320" x2="732" y2="724">
+      <stop offset="0" stop-color="#b6f0cf"/>
+      <stop offset="1" stop-color="#6ccbaa"/>
+    </linearGradient>
+  </defs>
+  <rect x="96" y="110" width="832" height="832" rx="195" fill="#071319" opacity=".33"/>
+  <rect x="98" y="94" width="828" height="828" rx="193" fill="url(#body)" stroke="url(#edge)" stroke-width="5"/>
+  <rect x="113" y="109" width="798" height="798" rx="181" fill="none" stroke="#a5e4d0" stroke-opacity=".12" stroke-width="3"/>
+  <circle cx="512" cy="512" r="192" fill="#10262d" opacity=".45"/>
+  <path d="M736 585 A235 235 0 1 1 630 308" fill="none" stroke="url(#loop)" stroke-width="48" stroke-linecap="round"/>
+  <path d="M681 349 C717 386 739 430 746 477 M690 445 L746 477 L777 422"
+        fill="none" stroke="#ffa792" stroke-width="48" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M380 482 V542 M446 451 V573 M512 414 V610 M578 451 V573 M644 482 V542"
+        fill="none" stroke="#dbf4e9" stroke-width="34" stroke-linecap="round"/>
+</svg>

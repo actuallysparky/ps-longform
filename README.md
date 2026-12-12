@@ -1,0 +1,25 @@
+# PaulXStretch Loops
+I made this so I could stack up to ten PaulStretch layers in a single instance during a live set. I wanted to be able to catch a sound while I was playing and stay with it for a while. A note trails off, a bit of noise catches my ear, and I can turn that little bit of audio into a drone. Then I can keep playing over it, catch another bit, and experiment with what happens when the two sit together.
+
+PaulXStretch Loops is my independent fork of [PaulXStretch](https://www.sonosaurus.com/paulxstretch/). It runs as a standalone app or as a VST3 audio effect on Apple Silicon Macs.
+
+## How this works
+- **Capture** takes the last few seconds of incoming audio and stretches them into a loop. You can also **Load** a WAV or another audio file into a slot. In your DAW of choice, put the VST3 after whatever you want to capture. In the standalone, choose your input under **Audio setup**.
+- All ten slots run together in one instance. Each has its own stretch, pitch, filters, fades, and level. Try pitching one loop down an octave and filtering the low end out of another. Give them a little time together and see what you hear.
+- **Save** exports one loop and **Save all** exports the bank. Live captures also include a dry WAV. If you’re working in Live, saving the Set keeps the loops and controls with the plug-in instance.
+
+## A very big thank you
+Thank you to **Nasca Octavian Paul**, who made the original [PaulStretch](https://hypermammut.sourceforge.net/paulstretch/), to **Xenakios**, who turned it into [PaulXStretch](https://xenakios.wordpress.com/paulxstretch-plugin/), and to **Jesse Chappell and Sonosaurus**, who have done so much to keep [PaulXStretch](https://github.com/essej/paulxstretch) alive and available. What a magnificent thing to give away. A tiny sound can turn into something I want to sit with for an hour. I’m genuinely grateful I got to build on that work and share this little offshoot with other people who like to do the same.
+
+A big thank-you to **ChatGPT (Codex)**, too, for helping me build, test, and document Loops. I couldn’t have done it without that help.
+
+## Build
+On an Apple Silicon Mac with CMake and the Xcode command-line tools:
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUniversalBinary=OFF
+cmake --build build --target PaulXStretchLoops PaulXStretchLoopsPlugin_VST3 --parallel
+```
+The app is in `build/PaulXStretchLoops_artefacts/Release/` and the plug-in is in `build/PaulXStretchLoopsPlugin_artefacts/Release/VST3/`. For a locally built copy, put the VST3 bundle in `~/Library/Audio/Plug-Ins/VST3/` and rescan in your host.
+
+## License
+PaulXStretch Loops is distributed under the [GNU GPLv3 with the inherited Section 7 exceptions](LICENSE). The fork adds live capture, a ten-slot loop mixer, and loop export to the upstream [PaulXStretch source](https://github.com/essej/paulxstretch/tree/b6175e904a445809b45b3a5ee8e18501055cd2ef). The initial Loops changes date to December 2026. See the [upstream README](UPSTREAM.md) for its original credits and dependency information.
