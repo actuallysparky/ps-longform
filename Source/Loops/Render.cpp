@@ -255,7 +255,7 @@ juce::Result RenderAudio::allocateCache()
 
     const auto* temporaryPath = std::getenv("TMPDIR");
     const auto directory = juce::File(temporaryPath && temporaryPath[0] == '/' ? temporaryPath : "/tmp")
-                               .getChildFile("PaulXStretch Loops");
+                               .getChildFile("PS Longform");
     const auto created = directory.createDirectory();
     if (created.failed())
         return created;

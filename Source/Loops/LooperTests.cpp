@@ -92,7 +92,7 @@ public:
 
 private:
     File root = File(SystemStats::getEnvironmentVariable("TMPDIR", "/tmp"))
-                    .getNonexistentChildFile("PaulXStretch Loops self-test", "");
+                    .getNonexistentChildFile("PS Longform self-test", "");
     AudioFormatManager formats;
 };
 
@@ -1175,12 +1175,12 @@ int runLooperTests()
         captureGap(fixtures);
         progressiveSaveSurvivesClear(fixtures);
         capturePerformance();
-        std::puts("PASS PaulXStretch Loops automated integration checks");
+        std::puts("PASS PS Longform automated integration checks");
         return 0;
     }
     catch (const std::exception& error)
     {
-        std::fprintf(stderr, "FAIL PaulXStretch Loops: %s\n", error.what());
+        std::fprintf(stderr, "FAIL PS Longform: %s\n", error.what());
         return 1;
     }
 }

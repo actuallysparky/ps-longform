@@ -42,6 +42,7 @@ private:
     static juce::PropertiesFile::Options options()
     {
         juce::PropertiesFile::Options result;
+        // Existing storage keys preserve remembered controls across the product rename.
 #if defined(PAULXSTRETCH_LOOPS_HOSTED)
         result.applicationName = "PaulXStretch Loops VST3 Controls";
 #else

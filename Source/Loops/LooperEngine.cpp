@@ -103,7 +103,7 @@ File scratch(const String& extension)
 {
     std::error_code error;
     auto path = std::filesystem::temp_directory_path(error);
-    auto root = File(error ? "/tmp" : path.string()).getChildFile("PaulXStretch Loops");
+    auto root = File(error ? "/tmp" : path.string()).getChildFile("PS Longform");
     root.createDirectory();
     return root.getChildFile(Uuid().toString() + extension);
 }
@@ -1336,7 +1336,7 @@ void LooperEngine::saveAll(BankSave tickets, File parent)
     state->post("Saving all loops...");
     queueExport([this, tickets = std::move(tickets), parent]
     {
-        const auto folder = parent.getChildFile("PaulXStretch Loops - " + Time::getCurrentTime().formatted("%Y-%m-%d %H%M%S")
+        const auto folder = parent.getChildFile("PS Longform - " + Time::getCurrentTime().formatted("%Y-%m-%d %H%M%S")
                                                 + " - " + Uuid().toString().substring(0, 8));
         std::error_code error;
         if (!std::filesystem::create_directory(folder.getFullPathName().toRawUTF8(), error))
@@ -1700,7 +1700,7 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
     int selected{};
     bool monitor = true, shortcuts = true;
     float master{};
-    const auto invalid = Result::fail("Invalid or unsupported PaulXStretch Loops DAW state.");
+    const auto invalid = Result::fail("Invalid or unsupported PS Longform DAW state.");
 
     auto parse = [&]() -> Result
     {

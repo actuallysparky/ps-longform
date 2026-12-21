@@ -48,7 +48,7 @@ public:
             action->removeListener(this);
     }
 
-    const juce::String getName() const override { return "PaulXStretch Loops"; }
+    const juce::String getName() const override { return "PS Longform"; }
     double getTailLengthSeconds() const override { return std::numeric_limits<double>::infinity(); }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }

@@ -5,6 +5,7 @@
 #include "LooperEngine.h"
 #include "PerformanceShortcuts.h"
 #include "RememberedSettings.h"
+#include <LoopsArtwork.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -526,7 +527,7 @@ private:
           hostedActions (std::move (actions))
     {
         setLookAndFeel (&look);
-        setTitle ("PaulXStretch Loops");
+        setTitle ("PS Longform");
         for (int i = 0; i < int (rows.size()); ++i)
         {
             auto& row = rows[size_t (i)];
@@ -577,6 +578,8 @@ private:
         };
         if (isHosted())
         {
+            editorMark = Drawable::createFromImageData (LoopsArtwork::paulxstretch_loops_editor_mark_svg,
+                                                        LoopsArtwork::paulxstretch_loops_editor_mark_svgSize);
             addAndMakeVisible (editorShortcuts);
             editorShortcuts.setTitle ("Editor shortcuts");
             editorShortcuts.setTooltip ("Use the standalone keyboard shortcuts while this editor has focus.");
@@ -745,7 +748,7 @@ public:
             }
         });
         AlertWindow::showOkCancelBox (MessageBoxIconType::InfoIcon, "An export is still in progress",
-            "Wait for the pending WAV files to finish before closing PaulXStretch Loops.",
+            "Wait for the pending WAV files to finish before closing PS Longform.",
             "Wait and quit", "Keep open", this, callback);
         return false;
     }
@@ -767,6 +770,8 @@ public:
         inspector = all.removeFromRight (jlimit (230, 315, getWidth() * 23 / 100));
         auto main = all.reduced (16, 9);
         auto audio = top.reduced (15, 14);
+        if (editorMark != nullptr)
+            editorMarkArea = audio.removeFromLeft (43).withTrimmedRight (11);
         if (! isHosted())
         {
             device.setBounds (audio.removeFromRight (111));
@@ -854,6 +859,8 @@ public:
         g.drawHorizontalLine (mixerDock.getY(), 0, float (getWidth()));
         g.drawHorizontalLine (footer.getY(), 0, float (getWidth()));
 
+        if (editorMark != nullptr)
+            editorMark->drawWithin (g, editorMarkArea.toFloat(), RectanglePlacement::centred, 1.0f);
         auto inputText = inputArea.withTrimmedRight (jmin (120, inputArea.getWidth() / 3));
         drawTextFit (g, isHosted() ? "Host input" : "Audio input", inputText.removeFromTop (17), subtle, 12);
         drawTextFit (g, deviceLabel, inputText, ink, 15, Justification::centredLeft, true);
@@ -1602,6 +1609,7 @@ private:
     Field filterHigh { "Filter high", RenderSettings::minimumFilterHz, RenderSettings::maximumFilterHz,
         1, 0.24, [] (double v) { return v == RenderSettings::maximumFilterHz ? String ("Off") : String (v, 0) + " Hz"; } };
     std::unique_ptr<FileChooser> chooser;
+    std::unique_ptr<Drawable> editorMark;
     SafePointer<DialogWindow> audioDialog;
     PerformanceShortcuts shortcuts;
     id keyMonitor = nil, keyWindowObserver = nil;
@@ -1615,7 +1623,7 @@ private:
     String deviceLabel, outputDescription, footerMessage, panelMessage, slotModeCaption;
     uint32 panelMessageUntil = 0;
     std::array<float, 2> inPeaks{}, outPeaks{};
-    Rectangle<int> top, footer, mixerDock, inspector, inputArea, listening, sourceHeading, sourceTitle,
+    Rectangle<int> top, footer, mixerDock, inspector, editorMarkArea, inputArea, listening, sourceHeading, sourceTitle,
                    waveformPanel, waveform, seamPanel, fadeTitle, retained, inspectorTitle, modeLabel, pendingArea;
 };
 
@@ -1638,11 +1646,19 @@ static int testHostedEditorShortcuts()
         [&] (int slot) { cleared.push_back (slot); },
         [&] { ++clearAllCount; }
     });
+    editor->setBounds (0, 0, 920, 640);
+    const auto mark = editor->createComponentSnapshot (editor->editorMarkArea);
+    if (! mark.isValid() || mark.getPixelAt (mark.getWidth() / 2, mark.getHeight() / 2).getGreen() <= 0x90)
+    {
+        std::fputs ("FAIL hosted editor ribbon did not render\n", stderr);
+        return 1;
+    }
+    std::puts ("PASS hosted editor renders the Loop Ribbon mark");
+
     auto* host = [[NSWindow alloc] initWithContentRect: NSMakeRect (30, 30, 920, 680)
                                             styleMask: NSWindowStyleMaskTitled
                                               backing: NSBackingStoreBuffered defer: NO];
     host.releasedWhenClosed = NO;
-    editor->setBounds (0, 0, 920, 640);
     editor->addToDesktop (0, host.contentView);
     editor->setVisible (true);
     auto* view = static_cast<NSView*> (editor->getPeer()->getNativeHandle());
@@ -1711,7 +1727,7 @@ class LoopsWindow : public DocumentWindow
 {
 public:
     LoopsWindow (PropertiesFile& preferences, String overrideOutput)
-        : DocumentWindow ("PaulXStretch Loops", background, DocumentWindow::allButtons)
+        : DocumentWindow ("PS Longform", background, DocumentWindow::allButtons)
     {
         setUsingNativeTitleBar (true);
         auto* panel = new LoopsPanel (preferences);
@@ -1730,7 +1746,7 @@ public:
 class LoopsApplication : public JUCEApplication
 {
 public:
-    const String getApplicationName() override { return "PaulXStretch Loops"; }
+    const String getApplicationName() override { return "PS Longform"; }
     const String getApplicationVersion() override { return "0.1.0"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
@@ -1774,6 +1790,7 @@ public:
         }
 
         PropertiesFile::Options options;
+        // Keep the pre-rename storage key so audio-device preferences survive.
         options.applicationName = "PaulXStretch Loops";
         options.filenameSuffix = ".settings";
         options.osxLibrarySubFolder = "Application Support";

@@ -184,8 +184,8 @@ int runHostedPluginTests(const juce::File& bundle)
         manager.addFormat(vst3);
         OwnedArray<PluginDescription> types;
         vst3->findAllTypesForFile(types, bundle.getFullPathName());
-        check(types.size() == 1 && types[0]->name == "PaulXStretch Loops" && !types[0]->isInstrument,
-              "Bundle must scan as one PaulXStretch Loops audio effect");
+        check(types.size() == 1 && types[0]->name == "PS Longform" && !types[0]->isInstrument,
+              "Bundle must scan as one PS Longform audio effect");
 
         const auto instantiate = [&](double sampleRate)
         {

@@ -1,7 +1,7 @@
-# PaulXStretch Loops
+# PS Longform
 I made this so I could stack up to ten PaulStretch layers in a single instance during a live set. I wanted to be able to catch a sound while I was playing and stay with it for a while. A note trails off, a bit of noise catches my ear, and I can turn that little bit of audio into a drone. Then I can keep playing over it, catch another bit, and experiment with what happens when the two sit together.
 
-PaulXStretch Loops is my independent fork of [PaulXStretch](https://www.sonosaurus.com/paulxstretch/). It runs as a standalone app or as a VST3 audio effect on Apple Silicon Macs.
+PS Longform is my independent fork of [PaulXStretch](https://www.sonosaurus.com/paulxstretch/). It runs as a standalone app or as a VST3 audio effect on Apple Silicon Macs.
 
 ## How this works
 - **Capture** takes the last few seconds of incoming audio and stretches them into a loop. You can also **Load** a WAV or another audio file into a slot. In your DAW of choice, put the VST3 after whatever you want to capture. In the standalone, choose your input under **Audio setup**.
@@ -11,15 +11,17 @@ PaulXStretch Loops is my independent fork of [PaulXStretch](https://www.sonosaur
 ## A very big thank you
 Thank you to **Nasca Octavian Paul**, who made the original [PaulStretch](https://hypermammut.sourceforge.net/paulstretch/), to **Xenakios**, who turned it into [PaulXStretch](https://xenakios.wordpress.com/paulxstretch-plugin/), and to **Jesse Chappell and Sonosaurus**, who have done so much to keep [PaulXStretch](https://github.com/essej/paulxstretch) alive and available. What a magnificent thing to give away. A tiny sound can turn into something I want to sit with for an hour. I’m genuinely grateful I got to build on that work and share this little offshoot with other people who like to do the same.
 
-A big thank-you to **ChatGPT (Codex)**, too, for helping me build, test, and document Loops. I couldn’t have done it without that help.
+A big thank-you to **ChatGPT (Codex)**, too, for helping me build, test, and document PS Longform. I couldn’t have done it without that help.
 
 ## Build
 On an Apple Silicon Mac with CMake and the Xcode command-line tools:
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUniversalBinary=OFF
-cmake --build build --target PaulXStretchLoops PaulXStretchLoopsPlugin_VST3 --parallel
+cmake --build build --target PSLongform PSLongformPlugin_VST3 --parallel
 ```
-The app is in `build/PaulXStretchLoops_artefacts/Release/` and the plug-in is in `build/PaulXStretchLoopsPlugin_artefacts/Release/VST3/`. For a locally built copy, put the VST3 bundle in `~/Library/Audio/Plug-Ins/VST3/` and rescan in your host.
+The build compiles FFTW 3.3.10 from the included official source archive, using ARM NEON on Apple Silicon. The app is in `build/PSLongform_artefacts/Release/` and the plug-in is in `build/PSLongformPlugin_artefacts/Release/VST3/`. For a locally built copy, put the VST3 bundle in `~/Library/Audio/Plug-Ins/VST3/` and rescan in your host.
 
 ## License
-PaulXStretch Loops is distributed under the [GNU GPLv3 with the inherited Section 7 exceptions](LICENSE). The fork adds live capture, a ten-slot loop mixer, and loop export to the upstream [PaulXStretch source](https://github.com/essej/paulxstretch/tree/b6175e904a445809b45b3a5ee8e18501055cd2ef). The initial Loops changes date to December 2026. See the [upstream README](UPSTREAM.md) for its original credits and dependency information.
+PS Longform is distributed under the [GNU GPLv3 with the inherited Section 7 exceptions](LICENSE). The fork adds live capture, a ten-slot loop mixer, and loop export to the upstream [PaulXStretch source](https://github.com/essej/paulxstretch/tree/b6175e904a445809b45b3a5ee8e18501055cd2ef). The initial PS Longform changes date to December 2026. See the [upstream README](UPSTREAM.md) for its original credits and dependency information.
+
+FFTW is distributed under the GNU GPL. Its complete upstream 3.3.10 source archive is included at `deps/fftw/fftw-3.3.10.tar.gz`, and `release/build-ps-longform-fftw.sh` contains the build instructions used for the linked library. See [FFTW](https://www.fftw.org/).
