@@ -27,9 +27,10 @@ for arch in "$@"; do
             make clean
         fi
         target_flags="-arch $arch -mmacosx-version-min=$minimum"
+        # A relative source path keeps FFTW's diagnostic file names portable.
         CC=clang CFLAGS="-O3 $target_flags" LDFLAGS="$target_flags" \
-            "$source_dir/configure" --host="$host" --enable-float "$simd" \
-                --enable-static --disable-shared --disable-fortran
+            ../fftw-3.3.10/configure --host="$host" --enable-float "$simd" \
+                --enable-static --disable-shared --disable-fortran --disable-dependency-tracking
         make -j 8
     )
     libraries+=("$work/.libs/libfftw3f.a")
