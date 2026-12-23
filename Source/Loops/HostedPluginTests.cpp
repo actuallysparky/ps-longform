@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <JuceHeader.h>
+#include "LooperEngine.h"
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -38,7 +39,7 @@ String firstSlotCycleDigest(const MemoryBlock& hostState)
     check(component != nullptr && state.fromBase64Encoding(component->getAllSubText()),
           "VST3 host state must contain the component payload");
     MemoryInputStream input(state, false);
-    check(input.readInt() == sessionMagic && input.readInt() == 3, "Unexpected looper state format");
+    check(input.readInt() == sessionMagic && input.readInt() == 4, "Unexpected looper state format");
     constexpr int renderSettingsBytes = 5 * sizeof(double) + sizeof(int32) + 1;
     constexpr int headerAfterVersion = sizeof(int32) + 1 + sizeof(float) + renderSettingsBytes;
     constexpr int slotBeforeKind = renderSettingsBytes + 3 * sizeof(double) + sizeof(float) + 2;
@@ -197,9 +198,29 @@ int runHostedPluginTests(const juce::File& bundle)
             return instance;
         };
 
+        const auto installEngineState = [](AudioPluginInstance& plugin, const MemoryBlock& state)
+        {
+            MemoryBlock hostState;
+            plugin.getStateInformation(hostState);
+            auto xml = AudioProcessor::getXmlFromBinary(hostState.getData(), static_cast<int>(hostState.getSize()));
+            auto* component = xml != nullptr ? xml->getChildByName("IComponent") : nullptr;
+            check(component != nullptr, "VST3 state includes IComponent");
+            component->deleteAllChildElements();
+            component->addTextElement(state.toBase64Encoding());
+            AudioProcessor::copyXmlToBinary(*xml, hostState);
+            plugin.setStateInformation(hostState.getData(), static_cast<int>(hostState.getSize()));
+        };
+
         MemoryBlock saved;
         {
             auto plugin = instantiate(rate);
+            // Remembered user controls may disable monitoring. Exercise fresh defaults
+            // explicitly without modifying the user's settings file.
+            LooperEngine defaults(false);
+            defaults.setHostedMode();
+            MemoryBlock fresh;
+            defaults.getHostedState(fresh);
+            installEngineState(*plugin, fresh);
             check(plugin->hasEditor(), "The VST3 should provide its own editor");
             std::unique_ptr<AudioProcessorEditor> editor(plugin->createEditorIfNeeded());
             check(editor != nullptr && editor->getWidth() > 0 && editor->getHeight() > 0,
@@ -245,6 +266,76 @@ int runHostedPluginTests(const juce::File& bundle)
             pulse(parameter(*reopened, "Clear 1"), audio);
             check(firstSlotCycleDigest(audio.readState()).isEmpty(), "Mapped Clear 1 must remove the restored slot from saved state");
             audio.waitForSilence("Restored loop must retain its original address");
+        }
+
+        {
+            struct TemporaryArchive
+            {
+                File folder = File(SystemStats::getEnvironmentVariable("TMPDIR", "/tmp"))
+                                  .getNonexistentChildFile("PS Longform hosted autosave", "");
+                ~TemporaryArchive() { folder.deleteRecursively(); }
+            } archive;
+            check(archive.folder.createDirectory().wasOk(), "Create isolated hosted Autosave test directory");
+            const auto prefix = archive.folder.getChildFile("host session");
+            const auto file = [&](int index, const String& kind)
+            {
+                return archive.folder.getChildFile("host session - #1-" + String(index) + " - " + kind + ".wav");
+            };
+            const auto waitForArchive = [&](HostAudio& audio, int index)
+            {
+                const auto deadline = Time::getMillisecondCounterHiRes() + 20000;
+                while ((!file(index, "source").existsAsFile() || !file(index, "loop").existsAsFile())
+                       && Time::getMillisecondCounterHiRes() < deadline)
+                {
+                    audio.pump(maxBlock);
+                    MessageManager::getInstance()->runDispatchLoopUntil(5);
+                }
+                check(file(index, "source").existsAsFile() && file(index, "loop").existsAsFile(),
+                      "Mapped capture must archive both WAVs with the plugin editor closed");
+            };
+
+            // Generate the same processor state that a user creates by engaging Autosave in the editor.
+            // Use the actual engine serializer so the host roundtrip exercises the deployed state format.
+            MemoryBlock processorSettings;
+            {
+                LooperEngine settings(false);
+                settings.setHostedMode();
+                auto controls = settings.newSettings();
+                controls.fft = 0.3;
+                controls.stretch = 2;
+                settings.edit(-1, controls);
+                settings.setWindow(0, 0.1);
+                settings.enableAutosave(prefix, false);
+                settings.getHostedState(processorSettings);
+            }
+            MemoryBlock archivedSet;
+            {
+                auto plugin = instantiate(rate);
+                // The VST3 host wraps the processor's opaque state in the IComponent element.
+                installEngineState(*plugin, processorSettings);
+                HostAudio audio(*plugin);
+                {
+                    std::unique_ptr<AudioProcessorEditor> editor(plugin->createEditorIfNeeded());
+                    check(editor != nullptr, "Open the editor with Autosave already armed");
+                }
+                audio.feedHistory();
+                pulse(parameter(*plugin, "Capture 1"), audio);
+                audio.waitForBakedFirstSlot("Mapped capture with armed Autosave after editor closes");
+                waitForArchive(audio, 1);
+                archivedSet = audio.readState();
+            }
+            {
+                auto plugin = instantiate(rate);
+                plugin->setStateInformation(archivedSet.getData(), static_cast<int>(archivedSet.getSize()));
+                HostAudio audio(*plugin);
+                audio.waitForBakedFirstSlot("Restored active archive and original layer");
+                check(!file(2, "source").existsAsFile() && !file(2, "loop").existsAsFile(),
+                      "Restoring an already archived layer does not append files");
+                audio.feedHistory();
+                pulse(parameter(*plugin, "Capture 1"), audio);
+                waitForArchive(audio, 2);
+            }
+            std::puts("PASS hosted Autosave survives editor closure, mapped Capture and Live Set restore");
         }
 
         std::puts("PASS VST3 scan, stereo track-chain input/output, editor construction, mappable actions, and portable host-state reopen");

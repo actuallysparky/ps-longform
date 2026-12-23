@@ -80,6 +80,12 @@ public:
     BankSave pinAll();
     void save(SaveTicket, juce::File loop, juce::File dry);
     void saveAll(BankSave, juce::File parent);
+    bool autosaveEnabled() const;
+    juce::File autosaveDestination() const;
+    juce::String autosaveStatus() const;
+    void enableAutosave(juce::File prefix, bool archiveExisting = true);
+    void disableAutosave();
+    void flushAutosave();
     bool hasPendingExports() const;
     juce::uint64 exportFailureCount() const;
     juce::String status() const;
@@ -97,7 +103,12 @@ private:
     int captureJobsForTest() const;
     struct State;
     std::unique_ptr<State> state;
-    void start(int, std::shared_ptr<Version>, std::function<juce::Result()> prepare, bool fast);
+    void start(int, std::shared_ptr<Version>, std::function<juce::Result()> prepare, bool fast, bool archive = false);
+    void archiveVersion(int, const std::shared_ptr<Version>&);
+    void recoverArchives();
+    void scheduleAutosaveEdit(int);
+    void flushAutosaveEdit(int);
+    void reprocessImpl(int, bool archive);
     void captureAt(int index, double trigger, double requested);
     void processAudio(const float* const*, int, float* const*, int, int, double forcedInputEnd, bool hosted);
     void pollDeviceStartup();

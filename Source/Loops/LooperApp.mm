@@ -565,6 +565,13 @@ private:
         saveBank.setTitle ("Save all slots");
         saveBank.setTooltip ("Export the loop WAVs and dry captures from all occupied slots.");
         saveBank.onClick = [this] { chooseSaveAll(); };
+        addAndMakeVisible (autosave);
+        autosave.setTitle ("Autosave session");
+        autosave.onClick = [this] { changeAutosave(); };
+        addAndMakeVisible (autosaveSummary);
+        label (autosaveSummary, "Autosave destination and status");
+        autosaveSummary.setFont (Font (12.0f));
+        autosaveSummary.setMinimumHorizontalScale (0.85f);
         addAndMakeVisible (clearBank);
         clearBank.setTitle ("Clear all slots");
         clearBank.onClick = [this] { clearAllSlots(); };
@@ -653,6 +660,13 @@ private:
             inputEnabled = authorisedInput (*prefs);
             engine.select (selected);
             remembered->restore (engine);
+            auto storedPrefix = prefs->getValue ("autosavePrefix");
+            if (File::isAbsolutePath (storedPrefix))
+            {
+                autosaveSuggestion = File (storedPrefix);
+                if (prefs->getBoolValue ("autosaveEnabled", false))
+                    engine.enableAutosave (autosaveSuggestion, false);
+            }
         }
         selected = engine.selectedSlot();
         installKeyHandling();
@@ -741,6 +755,7 @@ public:
                 safe->quitPromptOpen = false;
                 if (confirmed != 0)
                 {
+                    safe->engine.flushAutosave();
                     safe->quitAfterExports = true;
                     safe->cancelQuit.setVisible (true);
                     safe->refresh();
@@ -757,12 +772,16 @@ public:
     {
         auto all = getLocalBounds();
         top = all.removeFromTop (68);
-        footer = all.removeFromBottom (35);
-        auto footerActions = footer.reduced (12, 5).withTrimmedRight (232);
+        footer = all.removeFromBottom (55);
+        auto footerContent = footer.reduced (12, 0);
+        auto footerStatus = footerContent.removeFromTop (20);
+        autosaveSummary.setBounds (footerStatus.removeFromRight (footerStatus.getWidth() / 2));
+        auto footerActions = footerContent.reduced (0, 5).withTrimmedRight (232);
         if (! isHosted())
             cancelQuit.setBounds (footerActions.removeFromRight (98));
         clearBank.setBounds (footerActions.removeFromRight (82).withTrimmedRight (4));
         saveBank.setBounds (footerActions.removeFromRight (82).withTrimmedRight (4));
+        autosave.setBounds (footerActions.removeFromRight (106).withTrimmedRight (9));
         if (isHosted())
             editorShortcuts.setBounds (footerActions.removeFromRight (137).withTrimmedRight (9));
         rememberSettings.setBounds (footerActions.removeFromRight (148).withTrimmedRight (9));
@@ -902,16 +921,16 @@ public:
         drawTextFit (g, shown.sourceSeconds > 0 ? String::fromUTF8 ("Retained source   •   ") + timeLabel (shown.sourceSeconds) : "No retained source",
               retained, subtle, 12);
 
-        auto lower = footer.reduced (12, 5);
+        auto lower = footer.reduced (12, 0).withTrimmedTop (20).reduced (0, 5);
         auto meterArea = lower.removeFromRight (118);
         meter (g, meterArea.reduced (0, 3), outPeaks);
         auto outputLabel = lower.removeFromRight (114);
         drawTextFit (g, outputDescription, outputLabel, subtle, 11, Justification::centredRight);
-        lower.removeFromRight (82 + 82 + 148 + (isHosted() ? 137 : 98));
         auto defaultHint = ! isHosted() || engine.hostedShortcutsEnabled()
             ? String::fromUTF8 ("0–9  Capture     ⌥ 0–9  Load     ⌘ 0–9  Save     ⌫ 0–9  Clear     ⌘⌫  Clear all") : String{};
         drawTextFit (g, footerMessage.isNotEmpty() ? footerMessage : defaultHint,
-              lower, footerMessage.isNotEmpty() ? mint : subtle, 12);
+              footer.reduced (12, 0).removeFromTop (20).withTrimmedRight (autosaveSummary.getWidth() + 10),
+              footerMessage.isNotEmpty() ? mint : subtle, 12);
     }
 
 private:
@@ -1205,6 +1224,70 @@ private:
             });
     }
 
+    void persistAutosave()
+    {
+        if (prefs == nullptr)
+            return;
+
+        prefs->setValue ("autosaveEnabled", engine.autosaveEnabled());
+        auto prefix = engine.autosaveDestination();
+        if (prefix == File())
+            prefix = autosaveSuggestion;
+        if (prefix != File())
+            prefs->setValue ("autosavePrefix", prefix.getFullPathName());
+        if (! prefs->saveIfNeeded())
+            setPanelStatus ("Couldn't remember the Autosave session on disk.");
+    }
+
+    void changeAutosave()
+    {
+        if (engine.autosaveEnabled())
+        {
+            engine.disableAutosave();
+            persistAutosave();
+            refresh();
+            return;
+        }
+
+        if (chooser != nullptr)
+        {
+            refresh();
+            return;
+        }
+
+        auto suggested = engine.autosaveDestination();
+        if (suggested == File())
+            suggested = autosaveSuggestion;
+        if (suggested == File())
+            suggested = saveDirectory.getChildFile ("PS Longform session");
+        chooser = std::make_unique<FileChooser> ("Choose a filename prefix and folder for Autosave", suggested,
+                                                "", true, false, this);
+        chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles,
+            [safe = SafePointer<LoopsPanel> (this)] (const FileChooser& panel)
+            {
+                if (safe == nullptr)
+                    return;
+                auto prefix = panel.getResult();
+                safe->chooser.reset();
+                if (prefix != File())
+                {
+                    if (prefix.hasFileExtension ("wav"))
+                        prefix = prefix.withFileExtension ("");
+                    if (! prefix.isDirectory() && prefix.getFileName().trim().isNotEmpty())
+                    {
+                        safe->autosaveSuggestion = prefix;
+                        safe->saveDirectory = prefix.getParentDirectory();
+                        safe->engine.enableAutosave (prefix);
+                        safe->persistAutosave();
+                    }
+                    else
+                        safe->setPanelStatus ("Choose a filename prefix within the Autosave folder.");
+                }
+                safe->refresh();
+            });
+        refresh();
+    }
+
     void chooseSave (int index)
     {
         if (chooser != nullptr)
@@ -1483,6 +1566,24 @@ private:
     void refresh()
     {
         rememberSettings.setToggleState (remembered->enabled(), dontSendNotification);
+        const auto autosaveEnabled = engine.autosaveEnabled();
+        const auto autosaveState = engine.autosaveStatus();
+        const auto autosavePrefix = engine.autosaveDestination();
+        auto autosaveText = "Autosave: " + autosaveState;
+        if (autosavePrefix != File())
+            autosaveText += " - " + autosavePrefix.getFullPathName();
+        autosave.setToggleState (autosaveEnabled, dontSendNotification);
+        autosave.setEnabled (chooser == nullptr);
+        autosaveSummary.setText (autosaveText, dontSendNotification);
+        autosaveSummary.setTooltip (autosaveText);
+        const auto autosaveFailed = autosaveState.containsIgnoreCase ("suspended")
+            || autosaveState.containsIgnoreCase ("error") || autosaveState.containsIgnoreCase ("failed");
+        const auto autosaveFinishing = autosaveState.containsIgnoreCase ("drain")
+            || autosaveState.containsIgnoreCase ("saving");
+        autosaveSummary.setColour (Label::textColourId, autosaveFailed ? coral
+            : autosaveEnabled || autosaveFinishing ? mint : subtle);
+        autosave.setTooltip (autosaveEnabled ? autosaveText + "\nSwitch off and finish pending exports."
+            : "Archive all slots and future captures in a folder of your choice.");
         master.set (engine.masterDecibels());
         bool occupied = false, busy = false;
         if (isHosted())
@@ -1588,7 +1689,8 @@ private:
     std::array<SlotStrip, 10> rows;
     TextButton capture { "Capture" }, load { String::fromUTF8 ("Load…") }, save { String::fromUTF8 ("Save…") }, clear { "Clear" }, device { "Audio setup" };
     TextButton cancelQuit { "Cancel quit" }, saveBank { "Save all" }, clearBank { "Clear all" };
-    ToggleButton editorShortcuts { "Editor shortcuts" }, rememberSettings { "Remember settings" };
+    ToggleButton editorShortcuts { "Editor shortcuts" }, rememberSettings { "Remember settings" }, autosave { "Autosave" };
+    Label autosaveSummary;
 #if ! defined(PAULXSTRETCH_LOOPS_HOSTED)
     friend int testHostedEditorShortcuts();
 #endif
@@ -1615,6 +1717,7 @@ private:
     id keyMonitor = nil, keyWindowObserver = nil;
     File openDirectory = File::getSpecialLocation (File::userMusicDirectory);
     File saveDirectory = File::getSpecialLocation (File::userDocumentsDirectory);
+    File autosaveSuggestion;
     int selected = 0;
     bool templateMode = false, inputEnabled = false, hasLiveInput = false;
     bool quitPromptOpen = false, quitAfterExports = false;
@@ -1747,7 +1850,7 @@ class LoopsApplication : public JUCEApplication
 {
 public:
     const String getApplicationName() override { return "PS Longform"; }
-    const String getApplicationVersion() override { return "0.1.0"; }
+    const String getApplicationVersion() override { return "0.1.1"; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const String& commandLine) override

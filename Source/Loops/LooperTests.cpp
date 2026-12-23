@@ -695,7 +695,23 @@ void hostedFileRoundTrip(Fixtures& fixture)
     waitFor([&] { return after.existsAsFile(); }, pump, "Export the restored cycle");
     insist(sameAudio(*fixture.reader(before), *fixture.reader(after)), "Reopening the Set must preserve the imported cycle exactly");
 
-    auto legacy = saved;
+    // V4 appends the archive prefix, armed flag and two archive paths per slot.
+    // This fixture has never enabled Autosave, so every extension string is empty.
+    constexpr size_t emptyArchiveBytes = sizeof(int32) + 1 + 10 * 2 * sizeof(int32);
+    auto version3 = saved;
+    const auto archiveOffset = version3.getSize() - sizeof(int32) - emptyArchiveBytes;
+    const auto* archiveData = static_cast<const char*>(version3.getData()) + archiveOffset;
+    insist(std::all_of(archiveData, archiveData + emptyArchiveBytes, [](char byte) { return byte == 0; }),
+           "Fixture's v4 archive extension is empty");
+    version3.removeSection(archiveOffset, emptyArchiveBytes);
+    static_cast<char*>(version3.getData())[sizeof(int32)] = 3;
+    {
+        LooperEngine oldSet(false);
+        oldSet.setHostedState(version3.getData(), static_cast<int>(version3.getSize()));
+        insist(oldSet.selectedSlot() == slot && oldSet.view(slot).settings == held && !oldSet.autosaveEnabled(),
+               "Version 3 Sets retain their controls without arming a new archive");
+    }
+    auto legacy = version3;
     legacy.removeSection(legacy.getSize() - sizeof(int32) - 1, 1);
     static_cast<char*>(legacy.getData())[sizeof(int32)] = 1;
     {
@@ -719,6 +735,373 @@ void hostedFileRoundTrip(Fixtures& fixture)
     insist(reopened.view(slot).nominalSeconds > view.nominalSeconds, "Reprocessing uses the restored hold settings");
     std::puts("PASS hosted file restore, committed WAV identity, settings, corrupt-state rejection, and retained-source reprocessing");
     std::puts("PASS opt-in settings across launches, opt-out, and Live Set precedence");
+}
+
+File archivedWav(const File& prefix, int slot, int index, const String& kind)
+{
+    return prefix.getSiblingFile(prefix.getFileName() + " - #" + String(slot) + "-"
+                                 + String(index) + " - " + kind + ".wav");
+}
+
+void autosaveSession(Fixtures& fixture)
+{
+    const auto prefix = fixture.path("autosave session").withFileExtension("");
+    const auto original = fixture.signal("autosave original", 4410, 1, 44100.0);
+    const auto source2 = archivedWav(prefix, 2, 1, "source");
+    const auto loop2 = archivedWav(prefix, 2, 1, "loop");
+    const auto loop2Revision = archivedWav(prefix, 2, 2, "loop");
+    const auto loop7Revision = archivedWav(prefix, 7, 2, "loop");
+    const auto loop2Final = archivedWav(prefix, 2, 3, "loop");
+    const auto manual = fixture.path("autosave comparison");
+    LooperEngine engine(false);
+    engine.startSyntheticDevice(rate, 0);
+    AudioBuffer<float> noInput(0, 256), output(2, 256);
+    const auto pump = [&] { engine.pumpSyntheticInput(noInput, output, Time::getMillisecondCounterHiRes() * 0.001); };
+    const auto idle = [&](int slot) { const auto view = engine.view(slot); return view.playing && !view.busy; };
+    const auto drain = [&](const String& description)
+    {
+        waitFor([&] { return !engine.hasPendingExports(); }, pump, description);
+    };
+    RenderSettings settings;
+    settings.fft = 0.3;
+    settings.stretch = 2;
+    settings.autoSeam = false;
+    settings.manualSeamSeconds = 0;
+    engine.edit(-1, settings);
+    for (int slot = 0; slot < 10; ++slot)
+    {
+        engine.setFades(slot, 0, 0);
+        engine.load(slot, original);
+    }
+    const auto tenReady = [&]
+    {
+        for (int slot = 0; slot < 10; ++slot)
+            if (!idle(slot))
+                return false;
+        return true;
+    };
+    waitFor(tenReady, pump, "Ten existing layers ready before enabling Autosave");
+    insist(!engine.autosaveEnabled(), "Fresh engine starts with Autosave disabled");
+    engine.enableAutosave(prefix);
+    insist(engine.autosaveEnabled() && engine.autosaveDestination() == prefix, "Autosave retains chosen archive prefix");
+    std::array<double, 120> callbackTimes{};
+    for (auto& elapsed : callbackTimes)
+    {
+        const auto start = Time::getMillisecondCounterHiRes();
+        pump();
+        elapsed = Time::getMillisecondCounterHiRes() - start;
+    }
+    std::sort(callbackTimes.begin(), callbackTimes.end());
+    const auto budget = 1000.0 * output.getNumSamples() / rate;
+    const auto overruns = std::count_if(callbackTimes.begin(), callbackTimes.end(), [budget](double duration)
+    {
+        return duration > budget;
+    });
+    std::printf("Ten-layer mix with Autosave active. Callback p95 %.3f ms. %td/%zu above %.3f ms block deadline.\n",
+                callbackTimes[113], overruns, callbackTimes.size(), budget);
+    insist(callbackTimes[113] < budget && tenReady(), "Autosave preserves the ten-layer synthetic playback budget");
+    const auto tenArchived = [&]
+    {
+        for (int slot = 0; slot < 10; ++slot)
+        {
+            const int displayed = (slot + 1) % 10;
+            if (!archivedWav(prefix, displayed, 1, "source").existsAsFile()
+                || !archivedWav(prefix, displayed, 1, "loop").existsAsFile())
+                return false;
+        }
+        return true;
+    };
+    waitFor(tenArchived, pump, "Autosave archives all occupied slots when enabled");
+    drain("Initial Autosave snapshot drains");
+    const auto dry = fixture.reader(source2);
+    insist(dry->sampleRate == 44100.0 && dry->numChannels == 1 && dry->usesFloatingPointData
+               && sameAudio(*fixture.reader(original), *dry), "Loaded source archive is exact native mono PCM");
+    engine.save(engine.pin(1), manual, {});
+    drain("Manual comparison export alongside Autosave");
+    insist(sameAudio(*fixture.reader(manual), *fixture.reader(loop2)),
+           "Initial Autosave loop is exactly the canonical manually exported cycle");
+    insist(original.deleteFile(), "Retained source survives moving the original file");
+
+    engine.setLive(1, true);
+    engine.setLive(6, true);
+    auto revised = settings;
+    revised.stretch = 3;
+    engine.edit(1, revised);
+    const auto began = Time::getMillisecondCounterHiRes();
+    // A second edit restarts slot 2's quiet timer. Slot 7 changes later still.
+    while (Time::getMillisecondCounterHiRes() - began < 1000)
+    {
+        pump();
+        dispatchMessages(8);
+    }
+    revised.stretch = 4;
+    engine.edit(1, revised);
+    const auto lastEdit2 = Time::getMillisecondCounterHiRes();
+    while (Time::getMillisecondCounterHiRes() - lastEdit2 < 2000)
+    {
+        pump();
+        dispatchMessages(8);
+    }
+    auto revised7 = settings;
+    revised7.stretch = 5;
+    engine.edit(6, revised7);
+    insist(!loop2Revision.existsAsFile() && !loop7Revision.existsAsFile(), "No revision before its quiet interval");
+    waitFor([&] { return loop2Revision.existsAsFile(); }, pump, "Settled slot 2 Live revision is saved", 12000);
+    insist(Time::getMillisecondCounterHiRes() - lastEdit2 >= 4900,
+           "Each Live revision observes the five-second quiet interval from its last edit");
+    insist(!loop7Revision.existsAsFile(), "Editing slot 7 does not extend slot 2's independent quiet timer");
+    waitFor([&] { return loop7Revision.existsAsFile(); }, pump, "Slot 7 independently archives its settled revision");
+    drain("Settled Live edits drain");
+    insist(fixture.reader(loop2Revision)->lengthInSamples == 19200
+               && fixture.reader(loop7Revision)->lengthInSamples == 24000,
+           "Only final stretch values from the independent Live edit batches are archived");
+    insist(!archivedWav(prefix, 2, 2, "source").existsAsFile()
+               && !archivedWav(prefix, 7, 2, "source").existsAsFile(),
+           "Reprocessing never duplicates the original source WAV");
+
+    engine.setLive(6, false);
+    revised7.stretch = 7;
+    engine.edit(6, revised7);
+    revised.stretch = 6;
+    engine.edit(1, revised);
+    // Switching off immediately flushes slot 2's pending Live work but does not apply Hold edits.
+    engine.disableAutosave();
+    insist(!engine.autosaveEnabled(), "Switching off stops future Autosave admission");
+    waitFor([&] { return loop2Final.existsAsFile() && !engine.hasPendingExports(); }, pump,
+            "Disabling flushes pending Live edits without waiting for another capture");
+    insist(fixture.reader(loop2Final)->lengthInSamples == 28800 && !archivedWav(prefix, 2, 3, "source").existsAsFile(),
+           "Final drained revision retains the last applied stretch and original source");
+    insist(engine.view(6).pending && engine.view(6).settings.stretch == 7
+               && !archivedWav(prefix, 7, 3, "loop").existsAsFile(),
+           "Unapplied Hold edits remain pending when Autosave stops");
+    engine.reprocess(6);
+    waitFor([&] { return idle(6) && !engine.view(6).pending; }, pump, "Explicitly apply Hold edit after disabling");
+    insist(!archivedWav(prefix, 7, 3, "loop").existsAsFile(), "No archives are admitted while disabled");
+    std::puts("PASS Autosave occupied snapshot, native source and canonical cycle, independent Live debounce, single source and disable drain");
+}
+
+void autosaveSupersededCapture(Fixtures& fixture)
+{
+    LooperEngine engine(false);
+    engine.startSyntheticDevice(rate, 2);
+    constexpr int block = 256;
+    constexpr int preceding = 4800;
+    constexpr int firstTrigger = 9301;
+    constexpr int secondTrigger = 9941;
+    auto epoch = Time::getMillisecondCounterHiRes() * 0.001 - 2.0;
+    int nextFrame = 0;
+    AudioBuffer<float> input(2, block), output(2, block);
+    const auto pump = [&]
+    {
+        for (int c = 0; c < 2; ++c)
+            for (int i = 0; i < block; ++i)
+                input.setSample(c, i, Fixtures::fixtureValue(c, nextFrame + i));
+        nextFrame += block;
+        engine.pumpSyntheticInput(input, output, epoch + nextFrame / rate);
+    };
+    while (nextFrame < 10240)
+        pump();
+
+    RenderSettings settings;
+    settings.fft = 0.3;
+    settings.stretch = 2;
+    settings.autoSeam = false;
+    settings.manualSeamSeconds = 0;
+    engine.edit(-1, settings);
+    engine.setWindow(9, 0.1);
+    engine.setFades(9, 0, 0);
+    const auto prefix = fixture.path("autosave rapid capture").withFileExtension("");
+    engine.enableAutosave(prefix);
+    engine.capture(9, epoch + (firstTrigger - 0.25) / rate);
+    engine.capture(9, epoch + (secondTrigger - 0.25) / rate);
+    engine.clearAll();
+    engine.disableAutosave();
+    waitFor([&] { return archivedWav(prefix, 0, 1, "loop").existsAsFile()
+                           && archivedWav(prefix, 0, 2, "loop").existsAsFile()
+                           && !engine.hasPendingExports(); }, pump,
+            "Both superseded capture stretches survive immediate Clear all and disabling Autosave");
+    insist(!engine.view(9).playing && !engine.view(9).busy && !engine.pin(9),
+           "Archive-only captures cannot become audible or resurrect a cleared slot");
+    for (int index = 1; index <= 2; ++index)
+    {
+        const auto source = archivedWav(prefix, 0, index, "source");
+        const auto loop = archivedWav(prefix, 0, index, "loop");
+        auto dry = fixture.reader(source);
+        insist(dry->numChannels == 2 && dry->sampleRate == rate && dry->lengthInSamples == preceding,
+               "Rapid capture archives the exact native history length and format");
+        AudioBuffer<float> samples(2, preceding);
+        insist(dry->read(samples.getArrayOfWritePointers(), 2, 0, preceding), "Read archived raw capture");
+        const int end = index == 1 ? firstTrigger : secondTrigger;
+        for (int i = 0; i < preceding; ++i)
+            for (int c = 0; c < 2; ++c)
+                insist(samples.getSample(c, i) == Fixtures::fixtureValue(c, end - preceding + i),
+                       "Rapid capture archive uses its original event timestamp");
+        auto rendered = fixture.reader(loop);
+        insist(rendered->lengthInSamples == 9600 && rendered->usesFloatingPointData,
+               "Archive-only render produces its entire canonical cycle");
+    }
+    const auto firstImport = fixture.signal("first rapid import", 2400, 1);
+    const auto secondImport = fixture.signal("second rapid import", 4800, 2);
+    engine.enableAutosave(prefix);
+    engine.load(9, firstImport);
+    engine.load(9, secondImport);
+    engine.clear(9);
+    engine.disableAutosave();
+    waitFor([&] { return archivedWav(prefix, 0, 3, "loop").existsAsFile()
+                           && archivedWav(prefix, 0, 4, "loop").existsAsFile()
+                           && !engine.hasPendingExports(); }, pump,
+            "Both superseded file imports complete after Clear and disabling Autosave");
+    insist(sameAudio(*fixture.reader(firstImport), *fixture.reader(archivedWav(prefix, 0, 3, "source")))
+               && sameAudio(*fixture.reader(secondImport), *fixture.reader(archivedWav(prefix, 0, 4, "source"))),
+           "Each rapid load archives the original file assigned to its index");
+    insist(!engine.view(9).playing && !engine.view(9).busy && !engine.pin(9),
+           "Archive-only file imports cannot resurrect a cleared slot");
+    std::puts("PASS Autosave superseded live captures and file imports survive Clear without playback resurrection");
+}
+
+void autosaveHostedStateAndCollisions(Fixtures& fixture)
+{
+    const auto prefix = fixture.path("autosave host restore").withFileExtension("");
+    const auto original = fixture.signal("autosave restore source", 4800, 2);
+    const auto existing = archivedWav(prefix, 1, 8, "loop");
+    insist(original.copyFileTo(existing), "Reserve an existing archive index from an earlier session");
+    const auto preserved = existing.getSize();
+    MemoryBlock saved;
+    RenderSettings settings;
+    settings.fft = 0.3;
+    settings.stretch = 2;
+    settings.autoSeam = false;
+    const auto initial = archivedWav(prefix, 1, 9, "loop");
+    const auto revision = archivedWav(prefix, 1, 10, "loop");
+    const auto afterRevision = archivedWav(prefix, 1, 11, "loop");
+    {
+        LooperEngine engine(false);
+        engine.setHostedMode();
+        AudioBuffer<float> audio(2, 256);
+        engine.prepareHosted(rate, audio.getNumSamples(), 2, 2);
+        const auto pump = [&]
+        {
+            audio.clear();
+            engine.processHosted(audio.getArrayOfReadPointers(), audio.getArrayOfWritePointers(), audio.getNumSamples());
+        };
+        engine.edit(-1, settings);
+        engine.enableAutosave(prefix);
+        engine.load(0, original);
+        waitFor([&] { return initial.existsAsFile() && !engine.hasPendingExports() && engine.view(0).playing; }, pump,
+                "Host archive starts after the highest occupied index");
+        engine.getHostedState(saved);
+        MemoryBlock rememberedControls;
+        engine.getHostedState(rememberedControls, true);
+        LooperEngine freshInstance(false);
+        freshInstance.setHostedMode();
+        freshInstance.setHostedState(rememberedControls.getData(), static_cast<int>(rememberedControls.getSize()), true);
+        insist(!freshInstance.autosaveEnabled(), "Remembered controls do not arm a different VST3 instance's archive");
+    }
+    {
+        LooperEngine reopened(false);
+        reopened.setHostedMode();
+        reopened.setHostedState(saved.getData(), static_cast<int>(saved.getSize()));
+        insist(reopened.autosaveEnabled() && reopened.autosaveDestination() == prefix,
+               "Saved host project restores the active Autosave destination");
+        AudioBuffer<float> audio(2, 256);
+        reopened.prepareHosted(rate, audio.getNumSamples(), 2, 2);
+        const auto pump = [&]
+        {
+            audio.clear();
+            reopened.processHosted(audio.getArrayOfReadPointers(), audio.getArrayOfWritePointers(), audio.getNumSamples());
+        };
+        waitFor([&] { return reopened.view(0).playing && !reopened.view(0).busy && !reopened.hasPendingExports(); }, pump,
+                "Restore an already archived slot without a duplicate save");
+        insist(!revision.existsAsFile(), "Restoring an already archived loop does not append a duplicate revision");
+        settings.stretch = 3;
+        reopened.edit(0, settings);
+        reopened.reprocess(0);
+        waitFor([&] { return revision.existsAsFile() && !reopened.hasPendingExports(); }, pump,
+                "Hold Reprocess after host reload appends a revision");
+        insist(!archivedWav(prefix, 1, 10, "source").existsAsFile(),
+               "Reopened source identity prevents duplicate dry archives");
+        reopened.load(0, original);
+        waitFor([&] { return afterRevision.existsAsFile() && !reopened.hasPendingExports(); }, pump,
+                "A newly loaded source after restore receives the following index");
+        insist(archivedWav(prefix, 1, 11, "source").existsAsFile(), "New source has its matching original WAV");
+        insist(existing.getSize() == preserved && sameAudio(*fixture.reader(existing), *fixture.reader(original)),
+               "A preexisting matching filename remains unchanged");
+        reopened.disableAutosave();
+    }
+    {
+        const auto secondSource = fixture.signal("concurrent archive source", 2400, 1);
+        LooperEngine first(false), second(false);
+        first.startSyntheticDevice(rate, 0);
+        second.startSyntheticDevice(rate, 0);
+        first.edit(-1, settings);
+        second.edit(-1, settings);
+        first.enableAutosave(prefix, false);
+        second.enableAutosave(prefix, false);
+        first.load(0, original);
+        second.load(0, secondSource);
+        AudioBuffer<float> noInput(0, 256), output(2, 256);
+        const auto pump = [&]
+        {
+            first.pumpSyntheticInput(noInput, output, Time::getMillisecondCounterHiRes() * 0.001);
+            second.pumpSyntheticInput(noInput, output, Time::getMillisecondCounterHiRes() * 0.001);
+        };
+        waitFor([&] { return archivedWav(prefix, 1, 12, "loop").existsAsFile()
+                               && archivedWav(prefix, 1, 13, "loop").existsAsFile()
+                               && !first.hasPendingExports() && !second.hasPendingExports(); }, pump,
+                "Two active engines sharing a prefix reserve different archive indices");
+        auto source12 = fixture.reader(archivedWav(prefix, 1, 12, "source"));
+        auto source13 = fixture.reader(archivedWav(prefix, 1, 13, "source"));
+        std::array<int64, 2> frames{source12->lengthInSamples, source13->lengthInSamples};
+        std::sort(frames.begin(), frames.end());
+        insist(frames == std::array<int64, 2>{2400, 4800}, "Concurrent archives retain both independent sources");
+    }
+    std::puts("PASS Autosave resumes host state without duplicate archived loops or overwritten files");
+}
+
+void autosaveDestinationRecovery(Fixtures& fixture)
+{
+    LooperEngine engine(false);
+    engine.startSyntheticDevice(rate, 0);
+    const auto folder = fixture.path("missing archive folder");
+    const auto prefix = folder.getChildFile("session");
+    const auto original = fixture.signal("archive destination recovery", 4800, 2);
+    AudioBuffer<float> noInput(0, 256), output(2, 256);
+    const auto pump = [&] { engine.pumpSyntheticInput(noInput, output, Time::getMillisecondCounterHiRes() * 0.001); };
+    RenderSettings settings;
+    settings.fft = 0.3;
+    settings.stretch = 2;
+    engine.edit(-1, settings);
+    engine.enableAutosave(prefix);
+    insist(engine.autosaveEnabled() && engine.autosaveStatus().containsIgnoreCase("suspended"),
+           "An unavailable archive destination suspends disk export visibly");
+    engine.load(0, original);
+    waitFor([&] { return engine.view(0).playing && !engine.view(0).busy; }, pump,
+            "Playback remains available when an enabled Autosave destination is inaccessible");
+    insist(folder.createDirectory(), "Restore the requested destination");
+    engine.enableAutosave(prefix);
+    waitFor([&] { return archivedWav(prefix, 1, 1, "source").existsAsFile()
+                           && archivedWav(prefix, 1, 1, "loop").existsAsFile() && !engine.hasPendingExports(); }, pump,
+            "Rearming Autosave after restoring its directory writes the occupied layer");
+    engine.disableAutosave();
+    const auto loop = archivedWav(prefix, 1, 1, "loop");
+    const auto previous = fixture.path("interrupted archive reference");
+    const auto ledger = folder.getChildFile("session - #1-1 - archive.json");
+    auto record = JSON::parse(ledger);
+    insist(record.getDynamicObject() != nullptr, "Read durable archive record");
+    record.getDynamicObject()->setProperty("status", "pending");
+    insist(loop.moveFileTo(previous) && ledger.replaceWithText(JSON::toString(record)),
+           "Simulate interruption after writing the retained source");
+    {
+        LooperEngine reopened(false);
+        reopened.enableAutosave(prefix, false);
+        waitFor([&] { return loop.existsAsFile() && !reopened.hasPendingExports(); }, [] {},
+                "Resume an interrupted archive from the source and ledger");
+        insist(fixture.reader(loop)->lengthInSamples == fixture.reader(previous)->lengthInSamples
+                   && !archivedWav(prefix, 1, 2, "loop").existsAsFile(),
+               "Recovery preserves the existing index and duration without another source copy");
+        reopened.disableAutosave();
+    }
+    std::puts("PASS Autosave unavailable-destination status, unaffected playback and recovery");
 }
 
 void independentPlaybackAndTemplate(Fixtures& fixture)
@@ -1169,6 +1552,10 @@ int runLooperTests()
         clearShortcuts();
         bankCases(fixtures);
         hostedFileRoundTrip(fixtures);
+        autosaveSession(fixtures);
+        autosaveSupersededCapture(fixtures);
+        autosaveHostedStateAndCollisions(fixtures);
+        autosaveDestinationRecovery(fixtures);
         independentPlaybackAndTemplate(fixtures);
         inputPreferenceRoundTrip();
         captureCase(fixtures);

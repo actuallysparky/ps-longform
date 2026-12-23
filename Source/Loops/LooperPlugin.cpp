@@ -109,7 +109,7 @@ public:
             {
                 addAndMakeVisible(*panel);
                 setResizable(true, true);
-                setResizeLimits(900, 620, 2000, 1400);
+                setResizeLimits(900, 640, 2000, 1400);
                 setSize(1150, 760);
             }
 

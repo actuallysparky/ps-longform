@@ -530,7 +530,7 @@ if (APPLE)
         SOURCES "${loops_editor_mark}")
     juce_add_gui_app(PSLongform
         PRODUCT_NAME "PS Longform"
-        VERSION "0.1.0"
+        VERSION "0.1.1"
         BUNDLE_ID "local.sparky.paulxstretchloops"
         ICON_BIG "${loops_bundle_icon}"
         ICON_SMALL "${loops_small_icon}"
@@ -539,7 +539,7 @@ if (APPLE)
     juce_add_plugin(PSLongformPlugin
         FORMATS VST3
         PRODUCT_NAME "PS Longform"
-        VERSION "0.1.0"
+        VERSION "0.1.1"
         COMPANY_NAME "Sparky"
         BUNDLE_ID "local.sparky.paulxstretchloops.vst3"
         ICON_BIG "${loops_bundle_icon}"

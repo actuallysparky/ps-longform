@@ -9,6 +9,9 @@
 #include <limits>
 #include <filesystem>
 #include <optional>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace juce { extern thread_local uint64 looperInputHostTime; }
 
@@ -69,7 +72,7 @@ struct Source
     {
         captured.reset();
         reservedDryMemory.fetch_sub(reservedBytes, std::memory_order_relaxed);
-        if (file != File{})
+        if (ownsFile && file != File{})
             file.deleteFile();
     }
 
@@ -96,6 +99,8 @@ struct Source
     double captureRate{};
     String name;
     bool live{};
+    bool ownsFile = true;
+    File archiveSource, archivePrefix;
     size_t reservedBytes{};
 };
 
@@ -132,6 +137,92 @@ Result publish(const File& output, const std::function<Result(const File&)>& wri
         return Result::fail("Couldn't replace " + output.getFileName());
     return result;
 }
+
+Result publishNew(const File& output, const std::function<Result(const File&)>& write)
+{
+    TemporaryFile staged(output);
+    auto result = write(staged.getFile());
+    if (result.wasOk() && ::link(staged.getFile().getFullPathName().toRawUTF8(),
+                                output.getFullPathName().toRawUTF8()) != 0)
+        return Result::fail("Cannot publish " + output.getFileName());
+    return result;
+}
+
+Result writeOriginal(const Source& source, const File& file)
+{
+    if (source.captured)
+        return writeDry(file, *source.captured, source.captureRate);
+    AudioFormatManager formats;
+    formats.registerBasicFormats();
+    std::unique_ptr<AudioFormatReader> reader(formats.createReaderFor(source.file));
+    if (!reader || reader->numChannels < 1 || reader->numChannels > 2)
+        return Result::fail("Cannot read retained original");
+    WavAudioFormat wav;
+    auto stream = file.createOutputStream();
+    if (!stream)
+        return Result::fail("Cannot open source WAV");
+    std::unique_ptr<AudioFormatWriter> writer(wav.createWriterFor(stream.get(), reader->sampleRate,
+        reader->numChannels, 32, {}, 0));
+    if (!writer)
+        return Result::fail("Cannot create source WAV");
+    stream.release();
+    return writer->writeFromAudioReader(*reader, 0, reader->lengthInSamples) && writer->flush()
+        ? Result::ok() : Result::fail("Cannot write source WAV");
+}
+}
+
+namespace
+{
+File reserveArchive(const File& prefix, int slot)
+{
+    const auto parent = prefix.getParentDirectory();
+    const auto stem = prefix.getFileName() + " - #" + String((slot + 1) % slotCount) + "-";
+    int64 next = 1;
+    for (const auto& file : parent.findChildFiles(File::findFiles, false))
+    {
+        const auto name = file.getFileName();
+        if (!name.startsWith(stem))
+            continue;
+        const auto number = name.substring(stem.length()).upToFirstOccurrenceOf(" - ", false, false);
+        if (number.isNotEmpty() && number.containsOnly("0123456789"))
+        {
+            const auto index = number.getLargeIntValue();
+            if (index > 0 && index < std::numeric_limits<int64>::max())
+                next = jmax(next, index + 1);
+        }
+    }
+    while (next < std::numeric_limits<int64>::max())
+    {
+        const auto base = parent.getChildFile(stem + String(next++));
+        const auto ledger = File(base.getFullPathName() + " - archive.json");
+        const auto fd = ::open(ledger.getFullPathName().toRawUTF8(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0)
+        {
+            ::close(fd);
+            return base;
+        }
+        if (errno != EEXIST)
+            return {};
+    }
+    return {};
+}
+
+struct ArchiveLock
+{
+    explicit ArchiveLock(const File& ledger)
+    {
+        const auto path = ledger.getSiblingFile("." + ledger.getFileName() + ".lock");
+        fd = ::open(path.getFullPathName().toRawUTF8(), O_RDWR | O_CREAT, 0600);
+        if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0)
+        {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    ~ArchiveLock() { if (fd >= 0) ::close(fd); }
+    bool acquired() const { return fd >= 0; }
+    int fd = -1;
+};
 }
 
 struct LooperEngine::Version
@@ -148,6 +239,7 @@ struct LooperEngine::Version
     std::atomic<Admission> admission{Admission::preparing};
     std::atomic<bool> sourceRetained{}, entrancePublished{}, finished{}, abandoned{};
     std::atomic<unsigned> exportPins{};
+    std::atomic<unsigned> archiveJobs{};
 
     void discardBeforeEntrance()
     {
@@ -161,6 +253,8 @@ struct LooperEngine::Version
     std::atomic<double> firstOutput{}, completion{}, workerStarted{}, sourceReady{}, renderReady{};
     uint64 unusedSince{};
     String error;
+    File archiveLoop, archivePrefix;
+    bool recoveredFromSource{};
 };
 
 struct LooperEngine::ExportPin
@@ -220,6 +314,9 @@ struct LooperEngine::State
         uint64 replacedSession{};
         bool prepared{}, live{};
         double liveAt{};
+        double archiveAt{};
+        std::shared_ptr<Version> archiveEditSource;
+        RenderSettings archiveEditSettings;
         double window{5};
         float levelDb{};
         std::atomic<double> fadeIn{2}, fadeOut{4};
@@ -303,7 +400,11 @@ struct LooperEngine::State
     std::array<std::atomic<float>, 2> input{}, output{};
     std::atomic<bool> stopping{};
     std::atomic<uint64> audioEpoch{};
-    ThreadPool background{1}, snapshots{2}, captures{2}, exports{1};
+    ThreadPool background{1}, snapshots{2}, captures{2}, exports{1}, archiveExports{1}, archiveRenders{1}, archiveSources{1};
+    File archiveDestination;
+    bool archiveEnabled{};
+    std::atomic<bool> archiveSuspended{};
+    std::atomic<unsigned> pendingArchive{};
     std::atomic<unsigned> pendingExports{};
     std::atomic<uint64> exportFailures{};
     std::atomic<bool> deviceRunning{};
@@ -341,12 +442,23 @@ LooperEngine::LooperEngine(bool automaticDevice, const String& deviceSettings,
 LooperEngine::~LooperEngine()
 {
     stopTimer();
+    flushAutosave();
+    // A plugin host cannot offer the standalone's asynchronous quit dialog.
+    // Give accepted archives a bounded chance to finish; surviving originals and
+    // pending ledger entries can be recovered next time the archive is armed.
+    const auto deadline = hostSeconds(mach_absolute_time()) + 2.0;
+    while (state->pendingArchive.load(std::memory_order_acquire) > 0
+           && hostSeconds(mach_absolute_time()) < deadline)
+        Thread::sleep(10);
     state->stopping = true;
     if (state->devices)
         state->devices->removeAudioCallback(this);
     state->snapshots.removeAllJobs(true, -1);
     state->captures.removeAllJobs(true, -1);
     state->background.removeAllJobs(true, -1);
+    state->archiveRenders.removeAllJobs(true, -1);
+    state->archiveSources.removeAllJobs(true, -1);
+    state->archiveExports.removeAllJobs(true, -1);
     state->exports.removeAllJobs(true, -1);
 }
 
@@ -893,6 +1005,8 @@ void LooperEngine::edit(int index, RenderSettings settings)
     auto& slot = state->slots.at(static_cast<size_t>(index));
     slot.prepare(state->defaults);
     slot.settings = settings;
+    if (slot.live)
+        scheduleAutosaveEdit(index);
     if (slot.live && (slot.pending || slot.committed.load(std::memory_order_acquire)))
         slot.liveAt = hostSeconds(mach_absolute_time()) + 0.16;
 }
@@ -902,7 +1016,11 @@ void LooperEngine::setLive(int index, bool enabled)
     const std::lock_guard<std::recursive_mutex> controlLock(state->control);
     auto& slot = state->slots.at(static_cast<size_t>(index));
     slot.prepare(state->defaults);
+    if (!enabled && slot.live)
+        flushAutosaveEdit(index);
     slot.live = enabled;
+    if (enabled)
+        scheduleAutosaveEdit(index);
     slot.liveAt = enabled ? hostSeconds(mach_absolute_time()) : 0;
 }
 
@@ -1014,7 +1132,7 @@ String LooperEngine::deviceState() const
 }
 
 void LooperEngine::start(int index, std::shared_ptr<Version> version,
-                         std::function<Result()> prepare, bool fast)
+                         std::function<Result()> prepare, bool fast, bool archive)
 {
     auto& s = *state;
     auto& slot = s.slots.at(static_cast<size_t>(index));
@@ -1037,13 +1155,16 @@ void LooperEngine::start(int index, std::shared_ptr<Version> version,
                 phaseReference = candidate;
     s.versions.push_back(version);
     s.readAhead.watch(version);
+    if (archive)
+        archiveVersion(index, version);
     slot.offer.store(version.get(), std::memory_order_release);
     s.post({});
     auto cancelled = [this, version]
     {
         return state->stopping.load(std::memory_order_acquire)
-            || version->abandoned.load(std::memory_order_acquire)
-            || version->admission.load(std::memory_order_acquire) == Version::Admission::discarded;
+            || (version->exportPins.load(std::memory_order_acquire) == 0
+                && (version->abandoned.load(std::memory_order_acquire)
+                    || version->admission.load(std::memory_order_acquire) == Version::Admission::discarded));
     };
     auto finish = [version](const Result& result)
     {
@@ -1213,7 +1334,8 @@ void LooperEngine::captureAt(int index, double trigger, double requested)
         source->file = scratch(".wav");
         return writeDry(source->file, captured, ring->rate);
     };
-    start(index, std::move(version), std::move(prepare), true);
+    flushAutosaveEdit(index);
+    start(index, std::move(version), std::move(prepare), true, true);
 }
 
 void LooperEngine::load(int index, File file)
@@ -1231,15 +1353,17 @@ void LooperEngine::load(int index, File file)
     version->source->name = file.getFileName();
     version->source->file = scratch(file.getFileExtension());
     auto source = version->source;
+    flushAutosaveEdit(index);
     start(index, std::move(version), [file, source]
     {
         return file.copyFileTo(source->file) ? Result::ok() : Result::fail("Cannot retain the selected audio file");
-    }, false);
+    }, false, true);
 }
 
 void LooperEngine::clear(int index)
 {
     const std::lock_guard<std::recursive_mutex> controlLock(state->control);
+    flushAutosaveEdit(index);
     auto& slot = state->slots.at(static_cast<size_t>(index));
     if (slot.pending)
         slot.pending->discardBeforeEntrance();
@@ -1262,6 +1386,15 @@ void LooperEngine::clearAll()
 
 void LooperEngine::reprocess(int index)
 {
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    auto& slot = state->slots.at(static_cast<size_t>(index));
+    slot.archiveAt = 0;
+    slot.archiveEditSource.reset();
+    reprocessImpl(index, true);
+}
+
+void LooperEngine::reprocessImpl(int index, bool archive)
+{
     const std::lock_guard<std::recursive_mutex> controlLock(state->control);
     auto& slot = state->slots.at(static_cast<size_t>(index));
     auto* active = slot.committed.load(std::memory_order_acquire);
@@ -1270,7 +1403,7 @@ void LooperEngine::reprocess(int index)
     auto version = std::make_shared<Version>(state->outputRate.load());
     version->requested = hostSeconds(mach_absolute_time());
     version->source = active->source;
-    start(index, std::move(version), [] { return Result::ok(); }, false);
+    start(index, std::move(version), [] { return Result::ok(); }, false, archive);
 }
 
 LooperEngine::SaveTicket LooperEngine::pin(int index)
@@ -1422,7 +1555,7 @@ void LooperEngine::writeExport(const SaveTicket& ticket, const File& destination
 namespace
 {
 constexpr int sessionMagic = 0x534c5850; // PXLS
-constexpr int sessionVersion = 3;
+constexpr int sessionVersion = 4;
 constexpr int sessionTail = 0x45584c50;
 // Leave room below the signed 32-bit host ABI for hosts that wrap binary state in base64.
 constexpr int64 sessionMaximum = 1024LL * 1024 * 1024;
@@ -1519,12 +1652,15 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
         float level{};
         bool prepared{}, live{};
         std::shared_ptr<Version> version;
+        String archiveSource, archiveLoop;
     };
 
     std::array<SlotSnapshot, slotCount> slots;
     RenderSettings defaults;
     int selected;
     bool monitor, shortcuts;
+    bool archiveEnabled = false;
+    String archivePrefix;
     float master;
     {
         const std::lock_guard<std::recursive_mutex> lock(state->control);
@@ -1533,6 +1669,11 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
         monitor = state->hostedMonitor.load();
         shortcuts = hostedShortcutsEnabled();
         master = state->masterDb.load();
+        if (!settingsOnly)
+        {
+            archiveEnabled = state->archiveEnabled;
+            archivePrefix = state->archiveDestination.getFullPathName();
+        }
         const auto find = [&](const Version* pointer)
         {
             return std::find_if(state->versions.begin(), state->versions.end(),
@@ -1564,7 +1705,13 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
                 || version->audio.failed.load(std::memory_order_acquire))
                 continue;
             if (auto entry = find(version); entry != state->versions.end())
+            {
                 snapshot.version = *entry;
+                if (version->source->archivePrefix == state->archiveDestination)
+                    snapshot.archiveSource = version->source->archiveSource.getFullPathName();
+                if (version->archivePrefix == state->archiveDestination)
+                    snapshot.archiveLoop = version->archiveLoop.getFullPathName();
+            }
         }
     }
 
@@ -1668,7 +1815,12 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
                     || (stored.cacheBytes > 0 && !version.audio.writeCommittedCache(out)))
                     return false;
             }
-            return out.writeBool(shortcuts) && out.writeInt(sessionTail);
+            if (!out.writeBool(shortcuts) || !writeText(out, archivePrefix) || !out.writeBool(archiveEnabled))
+                return false;
+            for (const auto& slot : slots)
+                if (!writeText(out, slot.archiveSource) || !writeText(out, slot.archiveLoop))
+                    return false;
+            return out.writeInt(sessionTail);
         };
         if (write())
         {
@@ -1699,6 +1851,8 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
     RenderSettings defaults;
     int selected{};
     bool monitor = true, shortcuts = true;
+    bool archiveEnabled = false;
+    String archivePrefix;
     float master{};
     const auto invalid = Result::fail("Invalid or unsupported PS Longform DAW state.");
 
@@ -1808,6 +1962,42 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
                 return invalid;
             shortcuts = flag != 0;
         }
+        if (versionNumber >= 4)
+        {
+            if (!readText(in, archivePrefix) || !enough(in, 1))
+                return invalid;
+            const auto flag = in.readByte();
+            if ((flag != 0 && flag != 1) || (flag && !File::isAbsolutePath(archivePrefix)))
+                return invalid;
+            archiveEnabled = flag != 0;
+            for (auto& slot : slots)
+            {
+                String source, loop;
+                if (!readText(in, source) || !readText(in, loop))
+                    return invalid;
+                if (!slot.version)
+                    continue;
+                if (File::isAbsolutePath(archivePrefix))
+                {
+                    const File prefix(archivePrefix);
+                    const auto validPath = [&](const String& path)
+                    {
+                        return File::isAbsolutePath(path) && File(path).getParentDirectory() == prefix.getParentDirectory()
+                            && File(path).getFileName().startsWith(prefix.getFileName() + " - #");
+                    };
+                    if (validPath(source))
+                    {
+                        slot.version->source->archivePrefix = prefix;
+                        slot.version->source->archiveSource = File(source);
+                    }
+                    if (validPath(loop))
+                    {
+                        slot.version->archivePrefix = prefix;
+                        slot.version->archiveLoop = File(loop);
+                    }
+                }
+            }
+        }
         return enough(in, sizeof(int32)) && in.readInt() == sessionTail && in.isExhausted()
             ? Result::ok() : invalid;
     };
@@ -1829,6 +2019,8 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
 
     auto& s = *state;
     const std::lock_guard<std::recursive_mutex> lock(s.control);
+    if (!settingsOnly)
+        disableAutosave();
     s.versions.reserve(s.versions.size() + slotCount);
     s.installingSession.store(true, std::memory_order_release);
     struct FinishInstall
@@ -1878,12 +2070,384 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
         version->admission.store(Version::Admission::ready, std::memory_order_release);
         slot.offer.store(version.get(), std::memory_order_release);
     }
+    if (!settingsOnly)
+    {
+        s.archiveDestination = File::isAbsolutePath(archivePrefix) ? File(archivePrefix) : File{};
+        s.archiveSuspended = false;
+        if (archiveEnabled)
+            enableAutosave(s.archiveDestination, false);
+    }
     s.post({});
 }
 
 bool LooperEngine::hasPendingExports() const
 {
-    return state->pendingExports.load(std::memory_order_acquire) > 0;
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    return state->pendingExports.load(std::memory_order_acquire) > 0
+        || state->pendingArchive.load(std::memory_order_acquire) > 0
+        || std::any_of(state->slots.begin(), state->slots.end(),
+                       [](const auto& slot) { return slot.archiveAt > 0; });
+}
+
+bool LooperEngine::autosaveEnabled() const
+{
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    return state->archiveEnabled;
+}
+
+File LooperEngine::autosaveDestination() const
+{
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    return state->archiveDestination;
+}
+
+String LooperEngine::autosaveStatus() const
+{
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    if (state->archiveSuspended && state->archiveEnabled)
+        return "Suspended — check the destination";
+    if (state->pendingArchive.load() > 0)
+        return state->archiveEnabled ? "Saving…" : "Finishing saves…";
+    if (!state->archiveEnabled)
+        return "Off";
+    return "Armed";
+}
+
+void LooperEngine::enableAutosave(File prefix, bool archiveExisting)
+{
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    auto& s = *state;
+    if (prefix == File{})
+        return;
+    s.archiveDestination = prefix;
+    s.archiveEnabled = true;
+    s.archiveSuspended = !prefix.getParentDirectory().isDirectory();
+    if (s.archiveSuspended)
+    {
+        s.post("Autosave destination is unavailable.");
+        return;
+    }
+    for (int i = 0; i < slotCount; ++i)
+    {
+        auto& slot = s.slots[static_cast<size_t>(i)];
+        auto* active = slot.committed.load(std::memory_order_acquire);
+        for (const auto& version : s.versions)
+            if ((version.get() == active || version == slot.pending)
+                && (archiveExisting || version->archivePrefix == prefix))
+                archiveVersion(i, version);
+    }
+    recoverArchives();
+}
+
+void LooperEngine::flushAutosave()
+{
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    for (int i = 0; i < slotCount; ++i)
+        flushAutosaveEdit(i);
+}
+
+void LooperEngine::disableAutosave()
+{
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    flushAutosave();
+    state->archiveEnabled = false;
+}
+
+void LooperEngine::archiveVersion(int index, const std::shared_ptr<Version>& version)
+{
+    auto& s = *state;
+    if (!s.archiveEnabled || s.archiveSuspended || !version)
+        return;
+    if (s.pendingArchive.load(std::memory_order_acquire) >= 256)
+    {
+        s.archiveSuspended = true;
+        s.exportFailures.fetch_add(1, std::memory_order_release);
+        s.post("Autosave queue is full. Rearm when pending exports finish.");
+        return;
+    }
+    if (version->archivePrefix == s.archiveDestination && version->archiveLoop != File{}
+        && ((version->archiveLoop.existsAsFile() && version->source->archiveSource.existsAsFile())
+            || version->archiveJobs.load() > 0))
+        return;
+    auto base = File{};
+    if (version->archivePrefix == s.archiveDestination && version->archiveLoop != File{}
+        && version->archiveLoop.getFileName().endsWith(" - loop.wav"))
+        base = File(version->archiveLoop.getFullPathName().dropLastCharacters(11));
+    const bool recovering = base != File{};
+    if (!recovering)
+        base = reserveArchive(s.archiveDestination, index);
+    if (base == File{})
+    {
+        s.archiveSuspended = true;
+        s.exportFailures.fetch_add(1, std::memory_order_release);
+        s.post("Autosave could not reserve an output filename.");
+        return;
+    }
+    const auto loop = File(base.getFullPathName() + " - loop.wav");
+    const auto ledger = File(base.getFullPathName() + " - archive.json");
+    auto reservation = std::make_shared<ArchiveLock>(ledger);
+    if (!reservation->acquired())
+    {
+        if (!recovering)
+        {
+            s.archiveSuspended = true;
+            s.exportFailures.fetch_add(1, std::memory_order_release);
+            s.post("Autosave could not lock its archive record.");
+        }
+        return;
+    }
+    const bool loopAlreadyWritten = recovering && loop.existsAsFile();
+    auto& source = *version->source;
+    const auto newSource = source.archivePrefix != s.archiveDestination || source.archiveSource == File{};
+    if (newSource)
+    {
+        source.archivePrefix = s.archiveDestination;
+        source.archiveSource = File(base.getFullPathName() + " - source.wav");
+    }
+    const auto dry = source.archiveSource;
+    version->archivePrefix = s.archiveDestination;
+    version->archiveLoop = loop;
+
+    const auto record = [ledger, loop, dry, version, settings = version->settings, rate = version->audio.rate,
+                         recovered = version->recoveredFromSource]
+        (const String& status, const String& error)
+    {
+        auto* entry = new DynamicObject();
+        entry->setProperty("loop", loop.getFileName());
+        entry->setProperty("source", dry.getFileName());
+        entry->setProperty("status", status);
+        entry->setProperty("error", error);
+        entry->setProperty("stretch", settings.stretch);
+        entry->setProperty("fft", settings.fft);
+        entry->setProperty("pitchCents", settings.pitchCents);
+        entry->setProperty("lowHz", settings.filterLowHz);
+        entry->setProperty("highHz", settings.filterHighHz);
+        entry->setProperty("autoSeam", settings.autoSeam);
+        entry->setProperty("seamSeconds", settings.manualSeamSeconds);
+        entry->setProperty("renderRate", rate);
+        entry->setProperty("recoveredFromSource", recovered);
+        entry->setProperty("effectiveOverlapFrames", version->audio.overlapFrames.load(std::memory_order_acquire));
+        return ledger.replaceWithText(JSON::toString(var(entry)));
+    };
+    if (!record("pending", {}))
+    {
+        s.archiveSuspended = true;
+        s.exportFailures.fetch_add(1, std::memory_order_release);
+        s.post("Autosave could not write the archive record.");
+        return;
+    }
+    auto pin = std::make_shared<ExportPin>(version);
+    struct SourceResult
+    {
+        Result result = Result::ok();
+        std::atomic<bool> finished{};
+    };
+    auto original = std::make_shared<SourceResult>();
+    s.pendingArchive.fetch_add(1, std::memory_order_relaxed);
+    version->archiveJobs.fetch_add(1, std::memory_order_relaxed);
+    s.archiveSources.addJob(std::function<void()>([this, pin, dry, original, newSource]
+    {
+        auto& queued = *pin->version;
+        while (!queued.sourceRetained.load(std::memory_order_acquire)
+               && !queued.finished.load(std::memory_order_acquire) && !state->stopping.load())
+            Thread::sleep(5);
+        if (newSource || !dry.existsAsFile())
+            original->result = queued.sourceRetained.load(std::memory_order_acquire)
+                ? publishNew(dry, [&](const File& staged) { return writeOriginal(*queued.source, staged); })
+                : Result::fail("Source was not retained");
+        original->finished.store(true, std::memory_order_release);
+    }));
+    s.archiveExports.addJob(std::function<void()>([this, pin, loop, original, record, reservation, loopAlreadyWritten]
+    {
+        struct Completion
+        {
+            State& state;
+            Version& version;
+            ~Completion()
+            {
+                version.archiveJobs.fetch_sub(1, std::memory_order_release);
+                state.pendingArchive.fetch_sub(1, std::memory_order_release);
+            }
+        } completion{*state, *pin->version};
+        auto& queued = *pin->version;
+        while (!loopAlreadyWritten && !queued.finished.load(std::memory_order_acquire) && !state->stopping.load())
+            Thread::sleep(10);
+        while (!original->finished.load(std::memory_order_acquire) && !state->stopping.load())
+            Thread::sleep(5);
+        const auto sourceResult = original->finished.load(std::memory_order_acquire)
+            ? original->result : Result::fail("Source export did not complete");
+        if (queued.finished.load(std::memory_order_acquire) && !queued.audio.failed.load())
+            record("rendered", {});
+        const auto loopResult = loopAlreadyWritten ? Result::ok()
+            : state->stopping.load() || queued.audio.failed.load()
+            ? Result::fail("Render did not complete")
+            : publishNew(loop, [&](const File& staged) { return exportCycle(queued.audio, staged); });
+        const auto error = sourceResult.getErrorMessage() + " " + loopResult.getErrorMessage();
+        const auto ok = sourceResult.wasOk() && loopResult.wasOk();
+        if (!record(ok ? "complete" : "failed", error.trim()) || !ok)
+        {
+            state->archiveSuspended = true;
+            state->exportFailures.fetch_add(1, std::memory_order_release);
+            state->post("Autosave: " + loop.getFileName() + " — " + error.trim());
+        }
+        else
+            state->post("Autosaved " + loop.getFileName());
+    }));
+}
+
+void LooperEngine::scheduleAutosaveEdit(int index)
+{
+    auto& s = *state;
+    if (!s.archiveEnabled || s.archiveSuspended)
+        return;
+    auto& slot = s.slots.at(static_cast<size_t>(index));
+    auto* active = slot.committed.load(std::memory_order_acquire);
+    auto candidate = slot.pending;
+    if (!candidate)
+        for (const auto& version : s.versions)
+            if (version.get() == active)
+                candidate = version;
+    if (!candidate || (!slot.archiveEditSource && candidate->settings == slot.settings))
+        return;
+    slot.archiveEditSource = candidate;
+    slot.archiveEditSettings = slot.settings;
+    slot.archiveAt = hostSeconds(mach_absolute_time()) + 5.0;
+}
+
+void LooperEngine::recoverArchives()
+{
+    auto& s = *state;
+    const auto prefix = s.archiveDestination;
+    const auto parent = prefix.getParentDirectory();
+    const auto stem = prefix.getFileName() + " - #";
+    for (const auto& ledger : parent.findChildFiles(File::findFiles, false, "*.json"))
+    {
+        const auto name = ledger.getFileName();
+        if (!name.startsWith(stem) || !name.endsWith(" - archive.json") || ledger.getSize() > 16384)
+            continue;
+        const auto digit = name.substring(stem.length(), stem.length() + 1);
+        if (!digit.containsOnly("0123456789"))
+            continue;
+        const auto base = ledger.getFullPathName().dropLastCharacters(15);
+        const auto loop = File(base + " - loop.wav");
+        if (loop.existsAsFile())
+            continue;
+        const auto record = JSON::parse(ledger);
+        const auto* entry = record.getDynamicObject();
+        if (!entry || !entry->hasProperty("renderRate") || entry->getProperty("status").toString() == "complete")
+            continue;
+        const auto sourceName = entry->getProperty("source").toString();
+        if (!sourceName.startsWith(stem) || sourceName.containsChar('/') || !sourceName.endsWith(" - source.wav"))
+            continue;
+        const auto source = parent.getChildFile(sourceName);
+        if (!source.existsAsFile())
+        {
+            ArchiveLock lock(ledger);
+            if (lock.acquired() && !source.existsAsFile())
+            {
+                record.getDynamicObject()->setProperty("status", "failed");
+                record.getDynamicObject()->setProperty("error", "Original audio unavailable for recovery");
+                ledger.replaceWithText(JSON::toString(record));
+                s.exportFailures.fetch_add(1, std::memory_order_release);
+                s.post("Autosave cannot recover " + loop.getFileName() + ": original audio unavailable.");
+            }
+            continue;
+        }
+        RenderSettings settings;
+        settings.stretch = static_cast<double>(entry->getProperty("stretch"));
+        settings.fft = static_cast<double>(entry->getProperty("fft"));
+        settings.pitchCents = static_cast<int>(entry->getProperty("pitchCents"));
+        settings.filterLowHz = static_cast<double>(entry->getProperty("lowHz"));
+        settings.filterHighHz = static_cast<double>(entry->getProperty("highHz"));
+        settings.autoSeam = static_cast<bool>(entry->getProperty("autoSeam"));
+        settings.manualSeamSeconds = static_cast<double>(entry->getProperty("seamSeconds"));
+        const auto rate = static_cast<double>(entry->getProperty("renderRate"));
+        if (!within(rate, 8000, 768000) || !within(settings.stretch, 0.1, 1024.0)
+            || !within(settings.fft, 0, 1) || !within(settings.filterLowHz, 20, 20000)
+            || !within(settings.filterHighHz, settings.filterLowHz, 20000)
+            || !within(settings.pitchCents, -2400, 2400) || !within(settings.manualSeamSeconds, 0, 60000000))
+            continue;
+        if (entry->hasProperty("effectiveOverlapFrames"))
+        {
+            const auto overlap = static_cast<int64>(entry->getProperty("effectiveOverlapFrames"));
+            if (overlap >= 0)
+            {
+                settings.autoSeam = false;
+                settings.manualSeamSeconds = overlap / rate;
+            }
+        }
+        auto version = std::make_shared<Version>(rate);
+        version->settings = settings;
+        version->recoveredFromSource = true;
+        version->archivePrefix = prefix;
+        version->archiveLoop = loop;
+        version->source = std::make_shared<Source>();
+        version->source->file = source;
+        version->source->ownsFile = false;
+        version->source->archivePrefix = prefix;
+        version->source->archiveSource = source;
+        version->sourceRetained = true;
+        archiveVersion((digit.getIntValue() + 9) % slotCount, version);
+        if (version->exportPins.load(std::memory_order_acquire) == 0)
+            continue;
+        s.archiveRenders.addJob(std::function<void()>([this, version]
+        {
+            const auto result = render(version->settings, version->source->file, version->audio, false, [] {},
+                                       [this] { return state->stopping.load(); });
+            version->audio.failed.store(result.failed(), std::memory_order_release);
+            version->finished.store(true, std::memory_order_release);
+        }));
+    }
+}
+
+void LooperEngine::flushAutosaveEdit(int index)
+{
+    auto& s = *state;
+    auto& slot = s.slots.at(static_cast<size_t>(index));
+    auto reference = std::move(slot.archiveEditSource);
+    slot.archiveAt = 0;
+    if (!reference || !s.archiveEnabled || s.archiveSuspended)
+        return;
+    const auto settings = slot.archiveEditSettings;
+    auto* committed = slot.committed.load(std::memory_order_acquire);
+    // Prefer the same version that will become audible, including one still rendering.
+    for (auto i = s.versions.rbegin(); i != s.versions.rend(); ++i)
+    {
+        const auto& candidate = *i;
+        if ((candidate.get() == committed || candidate == slot.pending || candidate == reference)
+            && candidate->source == reference->source && candidate->settings == settings
+            && !candidate->audio.failed.load() && !candidate->abandoned.load()
+            && (candidate->admission.load() != Version::Admission::discarded
+                || candidate->exportPins.load() > 0 || candidate->finished.load()))
+        {
+            archiveVersion(index, candidate);
+            return;
+        }
+    }
+    // Replacement, Clear or a mode change can precede the next live render.
+    // Complete that archive independently, with no offer to the audio mixer.
+    auto version = std::make_shared<Version>(s.outputRate.load());
+    version->source = reference->source;
+    version->settings = settings;
+    auto sourcePin = std::make_shared<ExportPin>(reference);
+    archiveVersion(index, version);
+    if (version->archiveLoop == File{} || s.archiveSuspended)
+        return;
+    s.archiveRenders.addJob(std::function<void()>([this, version, sourcePin]
+    {
+        const auto& prior = *sourcePin->version;
+        while (!prior.sourceRetained.load(std::memory_order_acquire)
+               && !prior.finished.load(std::memory_order_acquire) && !state->stopping.load())
+            Thread::sleep(5);
+        const bool ready = prior.sourceRetained.load(std::memory_order_acquire);
+        version->sourceRetained.store(ready, std::memory_order_release);
+        const auto result = ready && !state->stopping.load()
+            ? render(version->settings, version->source->file, version->audio, false, [] {},
+                     [this] { return state->stopping.load(); }, version->source->captured.get(), version->source->captureRate)
+            : Result::fail("Source was not retained");
+        version->audio.failed.store(result.failed(), std::memory_order_release);
+        version->finished.store(true, std::memory_order_release);
+    }));
 }
 
 uint64 LooperEngine::exportFailureCount() const
@@ -1964,8 +2528,10 @@ void LooperEngine::timerCallback()
             if (slot.pending && (!active || slot.pending.get() != active))
                 slot.liveAt = time + 0.16;
             else if (active != nullptr && active->settings != slot.settings)
-                reprocess(static_cast<int>(index));
+                reprocessImpl(static_cast<int>(index), false);
         }
+        if (slot.archiveAt > 0 && slot.archiveAt <= time && slot.liveAt == 0)
+            flushAutosaveEdit(static_cast<int>(index));
         auto pending = slot.pending;
         if (pending && pending->finished.load(std::memory_order_acquire))
         {
