@@ -11,6 +11,8 @@ PS Longform is my independent fork of [PaulXStretch](https://www.sonosaurus.com/
 ## A very big thank you
 Thank you to **Nasca Octavian Paul**, who made the original [PaulStretch](https://hypermammut.sourceforge.net/paulstretch/), to **Xenakios**, who turned it into [PaulXStretch](https://xenakios.wordpress.com/paulxstretch-plugin/), and to **Jesse Chappell and Sonosaurus**, who have done so much to keep [PaulXStretch](https://github.com/essej/paulxstretch) alive and available. What a magnificent thing to give away. A tiny sound can turn into something I want to sit with for an hour. I’m genuinely grateful I got to build on that work and share this little offshoot with other people who like to do the same.
 
+And a tip of the hat to **Blukač’s [Endless Processor](https://blukac.com/endless-processor.html)**, which inspired the idea of catching a sound and building it into layers while I keep playing.
+
 A big thank-you to **ChatGPT (Codex)**, too, for helping me build, test, and document PS Longform. I couldn’t have done it without that help.
 
 ## Build
