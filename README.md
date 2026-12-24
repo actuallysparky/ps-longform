@@ -13,6 +13,8 @@ For example, with the prefix `myfile`, the first capture in slot 2 produces `myf
 
 The Autosave destination and enabled state are remembered when you relaunch the standalone or reopen your saved Live Set. Numbering continues from the files already there, without overwriting them. Switching Autosave off lets the outstanding saves finish, including the last Live edits. Allow time for the saves to finish before closing your DAW. If a host closes while work is still pending, PS Longform can retry unfinished loops from their archived original audio the next time you resume Autosave. A recording interrupted before the source WAV is saved may be lost.
 
+If a temporary recording goes missing, PS Longform can still save the other layers and controls with your Set. When the stretched audio is available, the affected slot opens as **Loop only**. You can play and export it. To reprocess it, load or capture a new original.
+
 ## A very big thank you
 Thank you to **Nasca Octavian Paul**, who made the original [PaulStretch](https://hypermammut.sourceforge.net/paulstretch/), to **Xenakios**, who turned it into [PaulXStretch](https://xenakios.wordpress.com/paulxstretch-plugin/), and to **Jesse Chappell and Sonosaurus**, who have done so much to keep [PaulXStretch](https://github.com/essej/paulxstretch) alive and available. What a magnificent thing to give away. A tiny sound can turn into something I want to sit with for an hour. I’m genuinely grateful I got to build on that work and share this little offshoot with other people who like to do the same.
 
@@ -21,7 +23,7 @@ And a tip of the hat to **Blukač’s [Endless Processor](https://blukac.com/end
 A big thank-you to **ChatGPT (Codex)**, too, for helping me build, test, and document PS Longform. I couldn’t have done it without that help.
 
 ## Build
-On an Apple Silicon Mac with CMake and the Xcode command-line tools:
+On an Apple Silicon Mac with macOS 11 or later, CMake and the Xcode command-line tools:
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUniversalBinary=OFF
 cmake --build build --target PSLongform PSLongformPlugin_VST3 --parallel

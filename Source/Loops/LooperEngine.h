@@ -13,7 +13,7 @@ public:
     struct View
     {
         RenderSettings settings;
-        bool prepared{}, live{}, pending{}, playing{}, busy{}, captured{};
+        bool prepared{}, live{}, pending{}, playing{}, busy{}, captured{}, sourceAvailable{};
         juce::String name;
         double window{5}, fadeIn{2}, fadeOut{4}, sourceSeconds{}, nominalSeconds{}, loopSeconds{},
                effectiveSeam{}, progress{}, playhead{};
@@ -37,6 +37,7 @@ public:
     void setHostedMode() noexcept;
     void prepareHosted(double rate, int maximumBlockSize, int inputChannels, int outputChannels);
     void releaseHosted();
+    void setOfflineRendering(bool offline) noexcept;
     void processHosted(const float* const* input, float* const* output, int frames);
     int hostedInputChannels() const noexcept;
     int hostedOutputChannels() const noexcept;
@@ -101,6 +102,9 @@ private:
     void startDeviceAsyncImpl(const juce::String& settings, bool enableInput, const juce::String& preferredOutput,
                               double timeoutSeconds, std::function<juce::String()> simulatedOpen);
     int captureJobsForTest() const;
+    juce::File retainedSourceForTest(int index) const;
+    void getHostedStateWithBudget(juce::MemoryBlock&, bool settingsOnly, juce::int64 audioBudget);
+    void restoreHostedState(const void*, int, bool settingsOnly, const juce::File& sourceDirectory);
     struct State;
     std::unique_ptr<State> state;
     void start(int, std::shared_ptr<Version>, std::function<juce::Result()> prepare, bool fast, bool archive = false);

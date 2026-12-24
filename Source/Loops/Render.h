@@ -51,6 +51,7 @@ public:
     std::array<std::atomic<float>, 160> peaks{};
 
     bool sample(int64_t nominalFrame, float& left, float& right) const noexcept;
+    bool offlineSample(int64_t nominalFrame, float& left, float& right) const noexcept;
     int64_t cycleFrames() const noexcept;
     int64_t cycleStart() const noexcept;
     void prefetch() const noexcept;

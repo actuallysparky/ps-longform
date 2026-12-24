@@ -173,6 +173,88 @@ void pulse(AudioProcessorParameter& action, HostAudio& audio)
     action.endChangeGesture();
     audio.pump();
 }
+
+void offlineBounce(AudioPluginInstance& plugin,
+                   const std::function<void(AudioPluginInstance&, const MemoryBlock&)>& installEngineState)
+{
+    LooperEngine source(false);
+    source.prepareHosted(rate, maxBlock, 2, 2);
+    source.setInputMonitoring(false);
+    source.setMaster(0);
+    source.setFades(0, 0, 0);
+    source.setWindow(0, 1);
+    RenderSettings settings;
+    settings.fft = 0.3;
+    settings.stretch = 8;
+    settings.autoSeam = false;
+    settings.manualSeamSeconds = 0;
+    source.edit(0, settings);
+    AudioBuffer<float> block(2, maxBlock);
+    const auto pump = [&](LooperEngine& engine)
+    {
+        engine.processHosted(block.getArrayOfReadPointers(), block.getArrayOfWritePointers(), maxBlock);
+    };
+    for (int frame = 0; frame < rate; frame += maxBlock)
+    {
+        for (int channel = 0; channel < 2; ++channel)
+            for (int i = 0; i < maxBlock; ++i)
+                block.setSample(channel, i, 0.1f * std::sin(0.02f * (channel + 1) * (frame + i)));
+        pump(source);
+    }
+    source.captureHosted(0);
+    const auto deadline = Time::getMillisecondCounterHiRes() + 15000;
+    while ((!source.view(0).playing || source.view(0).busy) && Time::getMillisecondCounterHiRes() < deadline)
+    {
+        block.clear();
+        pump(source);
+        MessageManager::getInstance()->runDispatchLoopUntil(5);
+    }
+    const auto view = source.view(0);
+    check(view.playing && !view.busy && view.loopSeconds == 8, "Prepare a cycle longer than the read-ahead cache");
+    const auto start = std::llround(view.playhead * view.nominalSeconds * rate);
+    MemoryBlock saved;
+    source.getHostedState(saved);
+    TemporaryFile reference(String(".wav"));
+    source.save(source.pin(0), reference.getFile(), {});
+    while (source.hasPendingExports() && Time::getMillisecondCounterHiRes() < deadline)
+        Thread::sleep(5);
+    check(!source.hasPendingExports(), "Finish the offline bounce reference export");
+    AudioFormatManager formats;
+    formats.registerBasicFormats();
+    std::unique_ptr<AudioFormatReader> reader(formats.createReaderFor(reference.getFile()));
+    check(reader && reader->lengthInSamples == 8 * rate, "Read the complete exported reference cycle");
+    const auto frames = static_cast<int>(reader->lengthInSamples);
+    AudioBuffer<float> canonical(2, frames);
+    check(reader->read(canonical.getArrayOfWritePointers(), 2, 0, frames), "Decode the reference cycle");
+
+    const auto compare = [&](const std::function<void()>& process, const String& label)
+    {
+        // No pacing, message dispatch or sleeps. Cross the wrap twice and
+        // outrun the background reader by more than a full cache.
+        for (int frame = 0; frame < frames * 2; frame += maxBlock)
+        {
+            block.clear();
+            process();
+            for (int channel = 0; channel < 2; ++channel)
+                for (int i = 0; i < maxBlock; ++i)
+                    if (block.getSample(channel, i) != canonical.getSample(channel, (start + frame + i) % frames))
+                        throw std::runtime_error((label + " differs from the canonical WAV at frame "
+                                                 + String(frame + i)).toStdString());
+        }
+    };
+    LooperEngine restored(false);
+    restored.setHostedState(saved.getData(), static_cast<int>(saved.getSize()));
+    restored.prepareHosted(rate, maxBlock, 2, 2);
+    restored.setOfflineRendering(true);
+    compare([&] { pump(restored); }, "Offline engine");
+
+    installEngineState(plugin, saved);
+    plugin.setNonRealtime(true);
+    HostAudio audio(plugin);
+    MidiBuffer midi;
+    compare([&] { plugin.processBlock(block, midi); }, "Offline VST3");
+    std::puts("PASS unpaced engine and VST3 offline bounce matches two complete stereo WAV cycles sample for sample");
+}
 }
 
 int runHostedPluginTests(const juce::File& bundle)
@@ -338,6 +420,8 @@ int runHostedPluginTests(const juce::File& bundle)
             std::puts("PASS hosted Autosave survives editor closure, mapped Capture and Live Set restore");
         }
 
+        auto offline = instantiate(rate);
+        offlineBounce(*offline, installEngineState);
         std::puts("PASS VST3 scan, stereo track-chain input/output, editor construction, mappable actions, and portable host-state reopen");
         return 0;
     }

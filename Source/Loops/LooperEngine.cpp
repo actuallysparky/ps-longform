@@ -100,6 +100,7 @@ struct Source
     String name;
     bool live{};
     bool ownsFile = true;
+    bool bakedOnly{};
     File archiveSource, archivePrefix;
     size_t reservedBytes{};
 };
@@ -113,10 +114,9 @@ File scratch(const String& extension)
     return root.getChildFile(Uuid().toString() + extension);
 }
 
-Result writeDry(const File& path, const AudioBuffer<float>& samples, double rate)
+Result writeDryStream(std::unique_ptr<OutputStream> stream, const AudioBuffer<float>& samples, double rate)
 {
     WavAudioFormat wav;
-    auto stream = path.createOutputStream();
     if (!stream)
         return Result::fail("Cannot open the retained source WAV");
     std::unique_ptr<AudioFormatWriter> writer(wav.createWriterFor(stream.get(), rate,
@@ -127,6 +127,11 @@ Result writeDry(const File& path, const AudioBuffer<float>& samples, double rate
     if (!writer->writeFromAudioSampleBuffer(samples, 0, samples.getNumSamples()) || !writer->flush())
         return Result::fail("Cannot write the retained source WAV");
     return Result::ok();
+}
+
+Result writeDry(const File& path, const AudioBuffer<float>& samples, double rate)
+{
+    return writeDryStream(path.createOutputStream(), samples, rate);
 }
 
 Result publish(const File& output, const std::function<Result(const File&)>& write)
@@ -289,6 +294,7 @@ struct LooperEngine::State
         std::array<Segment, 128> segments;
         std::atomic<uint64> segmentCount{};
         std::atomic<int64> head{}, writingThrough{};
+        std::atomic<int> inputBlockFrames{};
         std::atomic<unsigned> sequence{};
         bool hasInput() const { return head.load(std::memory_order_acquire) > 0; }
     };
@@ -391,7 +397,7 @@ struct LooperEngine::State
     std::atomic<float> masterDb{-6.0f};
     float smoothMaster{Decibels::decibelsToGain(-6.0f)};
     std::atomic<bool> monitorInput{}, hosted{}, hostedMonitor{true}, installingSession{};
-    std::atomic<bool> hostedShortcuts{true};
+    std::atomic<bool> hostedShortcuts{true}, offlineRendering{};
     std::atomic<int> hostInputs{}, hostOutputs{};
     std::atomic<double> hostRate{}, lastHostedBlockEnd{};
     double hostedAnchor{};
@@ -414,9 +420,25 @@ struct LooperEngine::State
     StringArray knownOutputs;
     double openDeadline{};
     InputPreference preferredInput;
-    String message;
+    String message, hostWarning;
+    unsigned omittedSlots{};
     CriticalSection messageLock;
     ReadAheadWorker readAhead;
+
+    void setHostWarning(unsigned omitted, unsigned missingOriginal)
+    {
+        StringArray warnings;
+        for (int i = 0; i < slotCount; ++i)
+        {
+            const auto label = "Slot " + String((i + 1) % slotCount);
+            if (omitted & (1u << i))
+                warnings.add(label + " omitted from DAW save");
+            else if (missingOriginal & (1u << i))
+                warnings.add(label + " saved without original");
+        }
+        const ScopedLock lock(messageLock);
+        hostWarning = warnings.joinIntoString(". ");
+    }
 
     void post(String next)
     {
@@ -427,7 +449,7 @@ struct LooperEngine::State
 
 bool LooperEngine::SaveTicket::live() const
 {
-    return reservation && reservation->version->source->live;
+    return reservation && reservation->version->source->live && !reservation->version->source->bakedOnly;
 }
 
 LooperEngine::LooperEngine(bool automaticDevice, const String& deviceSettings,
@@ -634,8 +656,14 @@ void LooperEngine::prepareHosted(double rate, int, int inputChannels, int output
     s.deviceRunning.store(true, std::memory_order_release);
 }
 
+void LooperEngine::setOfflineRendering(bool offline) noexcept
+{
+    state->offlineRendering.store(offline, std::memory_order_relaxed);
+}
+
 void LooperEngine::releaseHosted()
 {
+    setOfflineRendering(false);
     state->lastHostedBlockEnd.store(0.0, std::memory_order_release);
     state->hostInputs.store(0);
     state->hostOutputs.store(0);
@@ -736,6 +764,7 @@ void LooperEngine::processAudio(const float* const* input, int inputCount, float
     const auto firstFrame = hasInput ? ring->head.load(std::memory_order_relaxed) : int64{};
     if (hasInput)
     {
+        ring->inputBlockFrames.store(frames, std::memory_order_relaxed);
         const auto channels = hasRightInput ? 2 : 1;
         const auto endTime = forcedInputEnd > 0 ? forcedInputEnd
                                                 : hostSeconds(inputTimestamp) + frames / ring->rate;
@@ -776,6 +805,7 @@ void LooperEngine::processAudio(const float* const* input, int inputCount, float
 
     auto rate = s.outputRate.load(std::memory_order_relaxed);
     const auto installingSession = s.installingSession.load(std::memory_order_acquire);
+    const bool offline = hosted && s.offlineRendering.load(std::memory_order_relaxed);
     auto smoothing = 1.0f - static_cast<float>(std::exp(-1.0 / (0.008 * rate)));
     for (auto& slot : s.slots)
     {
@@ -816,11 +846,25 @@ void LooperEngine::processAudio(const float* const* input, int inputCount, float
         auto* previous = slot.committed.load(std::memory_order_relaxed);
         if (!installingSession && next != nullptr && next != previous && !next->audio.failed.load(std::memory_order_relaxed))
         {
+            const auto recovering = slot.recovery.load(std::memory_order_acquire);
+            const bool ready = recovering || (next->generation == slot.generation.load(std::memory_order_acquire)
+                && next->admission.load(std::memory_order_acquire) == Version::Admission::ready);
+            if (ready && std::none_of(slot.voices.begin(), slot.voices.end(),
+                                     [](const auto& voice) { return voice.version == nullptr; }))
+            {
+                // Keep the current loop and make room for the next entrance.
+                // A constant slope avoids restarting the short fade every block.
+                State::Voice* oldest = nullptr;
+                for (auto& voice : slot.voices)
+                    if (voice.leaving && (!oldest || voice.version->generation < oldest->version->generation))
+                        oldest = &voice;
+                if (oldest)
+                    oldest->step = std::min(oldest->step, -1.0 / (0.005 * rate));
+            }
             for (auto& voice : slot.voices)
             {
                 if (voice.version != nullptr)
                     continue;
-                const auto recovering = slot.recovery.load(std::memory_order_acquire);
                 auto expected = Version::Admission::ready;
                 if (!recovering && (next->generation != slot.generation.load(std::memory_order_acquire)
                     || !next->admission.compare_exchange_strong(expected, Version::Admission::started,
@@ -865,7 +909,19 @@ void LooperEngine::processAudio(const float* const* input, int inputCount, float
                 auto& audio = version->audio;
                 auto frame = static_cast<int64>(voice.position);
                 float left{}, right{};
-                const auto hasSample = audio.sample(frame, left, right);
+                const auto readSample = [&](int64 position, float& l, float& r)
+                {
+                    if (!offline)
+                        return audio.sample(position, l, r);
+                    // Only a non-realtime bounce may outrun a progressive entrance.
+                    // Completed cycles read directly from the pinned mapping.
+                    while (position >= audio.available.load(std::memory_order_acquire)
+                           && !version->finished.load(std::memory_order_acquire)
+                           && !s.stopping.load(std::memory_order_acquire))
+                        Thread::sleep(1);
+                    return audio.offlineSample(position, l, r);
+                };
+                const auto hasSample = readSample(frame, left, right);
                 if (hasSample)
                 {
                     const auto amplitude = voice.envelope * slot.smoothed;
@@ -876,7 +932,7 @@ void LooperEngine::processAudio(const float* const* input, int inputCount, float
                         if (following >= audio.nominalFrames && audio.cycleFrames() > 0)
                             following = audio.cycleStart();
                         float nextLeft{}, nextRight{};
-                        if (audio.sample(following, nextLeft, nextRight))
+                        if (readSample(following, nextLeft, nextRight))
                         {
                             const auto fraction = static_cast<float>(voice.position - frame);
                             left += (nextLeft - left) * fraction;
@@ -1136,6 +1192,7 @@ void LooperEngine::start(int index, std::shared_ptr<Version> version,
 {
     auto& s = *state;
     auto& slot = s.slots.at(static_cast<size_t>(index));
+    s.omittedSlots &= ~(1u << index);
     if (!version->restored)
         version->settings = slot.settings;
     version->templateRevision = version->restored ? 0 : s.templateRevision;
@@ -1269,7 +1326,10 @@ void LooperEngine::captureAt(int index, double trigger, double requested)
         int64 segmentBegin{}, segmentEnd{}, head{};
         int channels{};
         double endTime{};
-        const auto deadline = hostSeconds(mach_absolute_time()) + 0.06;
+        // A trigger near the start of a device block may have to wait for
+        // the entire block, plus scheduler jitter, before it reaches the ring.
+        const auto blockDuration = ring->inputBlockFrames.load(std::memory_order_relaxed) / ring->rate;
+        const auto deadline = hostSeconds(mach_absolute_time()) + blockDuration + 0.06;
         do
         {
             const auto sequence = ring->sequence.load(std::memory_order_acquire);
@@ -1364,6 +1424,7 @@ void LooperEngine::clear(int index)
 {
     const std::lock_guard<std::recursive_mutex> controlLock(state->control);
     flushAutosaveEdit(index);
+    state->omittedSlots &= ~(1u << index);
     auto& slot = state->slots.at(static_cast<size_t>(index));
     if (slot.pending)
         slot.pending->discardBeforeEntrance();
@@ -1400,6 +1461,11 @@ void LooperEngine::reprocessImpl(int index, bool archive)
     auto* active = slot.committed.load(std::memory_order_acquire);
     if (active == nullptr)
         return;
+    if (active->source->bakedOnly)
+    {
+        state->post("Reprocess requires the original audio. Load or capture a new source.");
+        return;
+    }
     auto version = std::make_shared<Version>(state->outputRate.load());
     version->requested = hostSeconds(mach_absolute_time());
     version->source = active->source;
@@ -1556,6 +1622,8 @@ namespace
 {
 constexpr int sessionMagic = 0x534c5850; // PXLS
 constexpr int sessionVersion = 4;
+constexpr int partialSessionVersion = 5;
+constexpr int64 sessionAudioBudget = 1024LL * 1024 * 1024 - 16 * 1024 * slotCount;
 constexpr int sessionTail = 0x45584c50;
 // Leave room below the signed 32-bit host ABI for hosts that wrap binary state in base64.
 constexpr int64 sessionMaximum = 1024LL * 1024 * 1024;
@@ -1643,7 +1711,19 @@ bool transfer(InputStream& input, OutputStream& output, int64 size)
 }
 }
 
+File LooperEngine::retainedSourceForTest(int index) const
+{
+    const std::lock_guard<std::recursive_mutex> lock(state->control);
+    auto* version = state->slots.at(static_cast<size_t>(index)).committed.load(std::memory_order_acquire);
+    return version ? version->source->file : File{};
+}
+
 void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
+{
+    getHostedStateWithBudget(result, settingsOnly, sessionAudioBudget);
+}
+
+void LooperEngine::getHostedStateWithBudget(MemoryBlock& result, bool settingsOnly, int64 audioBudget)
 {
     struct SlotSnapshot
     {
@@ -1661,6 +1741,7 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
     bool monitor, shortcuts;
     bool archiveEnabled = false;
     String archivePrefix;
+    unsigned omitted = 0, missingOriginal = 0;
     float master;
     {
         const std::lock_guard<std::recursive_mutex> lock(state->control);
@@ -1671,6 +1752,7 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
         master = state->masterDb.load();
         if (!settingsOnly)
         {
+            omitted = state->omittedSlots;
             archiveEnabled = state->archiveEnabled;
             archivePrefix = state->archiveDestination.getFullPathName();
         }
@@ -1719,67 +1801,78 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
     {
         struct SourceSnapshot
         {
-            std::unique_ptr<TemporaryFile> temporary;
-            File retained;
+            MemoryBlock memory;
+            std::unique_ptr<InputStream> input;
+            String extension;
             int64 bytes{}, cacheBytes{};
         };
         std::array<SourceSnapshot, slotCount> sources;
-        // Reserve enough metadata for the maximum path and display name for every slot.
-        int64 remaining = sessionMaximum - 16 * 1024 * slotCount;
-        auto failure = String("Couldn't save the DAW state.");
+        auto remaining = jlimit<int64>(0, sessionAudioBudget, audioBudget);
         bool willRerender = false;
-        const auto prepare = [&]
+        AudioFormatManager formats;
+        formats.registerBasicFormats();
+
+        // Reserve originals first. One unreadable or oversized source must not
+        // consume the budget or prevent a later slot from being saved.
+        for (size_t i = 0; i < slots.size(); ++i)
         {
-            for (size_t i = 0; i < slots.size(); ++i)
+            const auto& slot = slots[i];
+            if (!slot.version)
+                continue;
+            const auto& source = *slot.version->source;
+            auto& stored = sources[i];
+            if (source.bakedOnly || remaining == 0)
+                continue;
+            if (source.captured)
             {
-                const auto& slot = slots[i];
-                if (!slot.version)
+                // Serialize in-memory captures without relying on free temp disk space.
+                auto output = std::make_unique<MemoryOutputStream>(stored.memory, false);
+                if (writeDryStream(std::move(output), *source.captured, source.captureRate).failed())
                     continue;
-                const auto& source = *slot.version->source;
-                auto& stored = sources[i];
-                stored.retained = source.file;
-                if (source.captured)
-                {
-                    stored.temporary = std::make_unique<TemporaryFile>(scratch(".wav"));
-                    stored.retained = stored.temporary->getFile();
-                    if (auto dry = writeDry(stored.retained, *source.captured, source.captureRate); dry.failed())
-                    {
-                        failure = dry.getErrorMessage();
-                        return false;
-                    }
-                }
-                stored.bytes = stored.retained.getSize();
-                if (stored.bytes <= 0)
-                    return false;
-                if (stored.bytes > remaining)
-                {
-                    failure = "Couldn't save the DAW state. The retained originals exceed the 1 GiB portable state budget.";
-                    return false;
-                }
-                remaining -= stored.bytes;
+                stored.extension = ".wav";
+                stored.bytes = static_cast<int64>(stored.memory.getSize());
+                stored.input = std::make_unique<MemoryInputStream>(stored.memory, false);
             }
-            for (size_t i = 0; i < slots.size(); ++i)
+            else
             {
-                if (!slots[i].version)
-                    continue;
-                const auto bytes = slots[i].version->audio.committedCacheSize();
-                if (bytes <= remaining)
+                stored.bytes = source.file.getSize();
+                if (stored.bytes <= 0 || stored.bytes > remaining)
                 {
-                    sources[i].cacheBytes = bytes;
-                    remaining -= bytes;
+                    stored.bytes = 0;
+                    continue;
                 }
-                else
-                    willRerender = true;
+                std::unique_ptr<AudioFormatReader> reader(formats.createReaderFor(source.file));
+                if (!reader || reader->lengthInSamples <= 0 || reader->numChannels < 1 || reader->numChannels > 2
+                    || (source.live && !reader->usesFloatingPointData))
+                {
+                    stored.bytes = 0;
+                    continue;
+                }
+                stored.extension = source.file.getFileExtension();
+                stored.input = source.file.createInputStream();
             }
-            return true;
-        };
-        if (!prepare())
+            if (!stored.input || stored.bytes <= 0 || stored.bytes > remaining
+                || stored.input->getTotalLength() != stored.bytes)
+            {
+                stored.bytes = 0;
+                continue;
+            }
+            remaining -= stored.bytes;
+        }
+        for (size_t i = 0; i < slots.size(); ++i)
         {
-            state->post(failure);
-            return;
+            if (!slots[i].version)
+                continue;
+            const auto bytes = slots[i].version->audio.committedCacheSize();
+            if (bytes <= remaining)
+            {
+                sources[i].cacheBytes = bytes;
+                remaining -= bytes;
+            }
         }
 
         MemoryBlock staged;
+        size_t encodedBytes{};
         const auto write = [&]
         {
             MemoryOutputStream out(staged, false);
@@ -1802,29 +1895,75 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
                 }
 
                 const auto& version = *slot.version;
-                const auto& stored = sources[i];
+                auto& stored = sources[i];
                 const auto& source = *version.source;
-                auto input = stored.retained.createInputStream();
-                if (!input || input->failedToOpen()
-                    || !out.writeByte(stored.cacheBytes > 0 ? audioRecordBaked : audioRecordPending)
-                    || !out.writeDouble(version.audio.rate) || !writeSettings(out, version.settings)
-                    || !out.writeBool(source.live) || !writeText(out, source.name)
-                    || !writeText(out, stored.retained.getFileExtension())
-                    || !out.writeInt64(stored.bytes) || !transfer(*input, out, stored.bytes)
-                    || !out.writeInt64(stored.cacheBytes)
-                    || (stored.cacheBytes > 0 && !version.audio.writeCommittedCache(out)))
-                    return false;
+                const auto position = out.getPosition();
+                const auto writeAudio = [&]
+                {
+                    if (!out.writeByte(stored.cacheBytes > 0 ? audioRecordBaked : audioRecordPending)
+                        || !out.writeDouble(version.audio.rate) || !writeSettings(out, version.settings)
+                        || !out.writeBool(source.live) || !writeText(out, source.name)
+                        || !writeText(out, stored.bytes > 0 ? stored.extension : String())
+                        || !out.writeInt64(stored.bytes)
+                        || (stored.bytes > 0 && !transfer(*stored.input, out, stored.bytes)))
+                        return false;
+                    return out.writeInt64(stored.cacheBytes)
+                        && (stored.cacheBytes == 0 || version.audio.writeCommittedCache(out));
+                };
+
+                // If an open source became unreadable during the copy, discard
+                // its partial bytes and retry this record with its baked cycle.
+                if (stored.bytes > 0 && !writeAudio())
+                {
+                    if (!out.setPosition(position))
+                        return false;
+                    remaining += stored.bytes;
+                    stored.bytes = 0;
+                    const auto cache = version.audio.committedCacheSize();
+                    if (stored.cacheBytes == 0 && cache <= remaining)
+                    {
+                        stored.cacheBytes = cache;
+                        remaining -= cache;
+                    }
+                }
+                if (stored.bytes == 0)
+                {
+                    if (stored.cacheBytes > 0 && writeAudio())
+                    {
+                        missingOriginal |= 1u << i;
+                        continue;
+                    }
+                    if (!out.setPosition(position) || !out.writeByte(audioRecordNone))
+                        return false;
+                    omitted |= 1u << i;
+                }
+                else if (stored.cacheBytes == 0)
+                    willRerender = true;
             }
             if (!out.writeBool(shortcuts) || !writeText(out, archivePrefix) || !out.writeBool(archiveEnabled))
                 return false;
             for (const auto& slot : slots)
                 if (!writeText(out, slot.archiveSource) || !writeText(out, slot.archiveLoop))
                     return false;
-            return out.writeInt(sessionTail);
+            if (omitted || missingOriginal)
+            {
+                const auto end = out.getPosition();
+                if (!out.setPosition(sizeof(int32)) || !out.writeInt(partialSessionVersion)
+                    || !out.setPosition(end) || !out.writeInt(static_cast<int>(omitted)))
+                    return false;
+            }
+            if (!out.writeInt(sessionTail))
+                return false;
+            // setPosition() rewinds after a short read but retains the old high-water mark.
+            encodedBytes = static_cast<size_t>(out.getPosition());
+            return true;
         };
         if (write())
         {
+            staged.setSize(encodedBytes);
             result.swapWith(staged);
+            if (!settingsOnly)
+                state->setHostWarning(omitted, missingOriginal);
             if (willRerender)
                 state->post("DAW state saved. Large loops will be rendered from their retained originals on reopen.");
             return;
@@ -1834,10 +1973,22 @@ void LooperEngine::getHostedState(MemoryBlock& result, bool settingsOnly)
     {
         // Leave the host's previous data intact if this snapshot cannot be built.
     }
-    state->post("Couldn't save the DAW state. The retained audio may exceed the host's state size limit.");
+    if (!settingsOnly && audioBudget > 0)
+    {
+        // A host may supply a fresh, empty buffer. Preserve its controls even
+        // when an unexpected allocation or stream failure prevents audio export.
+        getHostedStateWithBudget(result, false, 0);
+        return;
+    }
+    state->post("Couldn't save the DAW state.");
 }
 
 void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
+{
+    restoreHostedState(data, size, settingsOnly, {});
+}
+
+void LooperEngine::restoreHostedState(const void* data, int size, bool settingsOnly, const File& sourceDirectory)
 {
     struct RestoredSlot
     {
@@ -1851,6 +2002,7 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
     RenderSettings defaults;
     int selected{};
     bool monitor = true, shortcuts = true;
+    unsigned omitted = 0, missingOriginal = 0;
     bool archiveEnabled = false;
     String archivePrefix;
     float master{};
@@ -1864,7 +2016,7 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
         if (!enough(in, 17) || in.readInt() != sessionMagic)
             return invalid;
         const auto versionNumber = in.readInt();
-        if (versionNumber < 1 || versionNumber > sessionVersion)
+        if (versionNumber < 1 || versionNumber > partialSessionVersion)
             return invalid;
         selected = in.readInt();
         const auto monitorFlag = in.readByte();
@@ -1913,27 +2065,54 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
             source.live = sourceKind != 0;
             String extension;
             if ((sourceKind & ~1) != 0 || !readText(in, source.name) || !readText(in, extension)
-                || !extension.startsWithChar('.') || extension.length() > 16
-                || !extension.substring(1).containsOnly("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
                 || !enough(in, sizeof(int64)))
                 return invalid;
             const auto sourceBytes = in.readInt64();
-            if (sourceBytes <= 0 || sourceBytes > sessionMaximum || !enough(in, sourceBytes + sizeof(int64)))
+            if (sourceBytes < 0 || sourceBytes > sessionMaximum || !enough(in, sourceBytes + sizeof(int64)))
                 return invalid;
-
-            source.file = scratch(extension);
+            std::unique_ptr<AudioFormatReader> reader;
+            if (sourceBytes == 0)
             {
-                auto output = source.file.createOutputStream();
-                if (!output || output->failedToOpen() || !transfer(in, *output, sourceBytes))
-                    return Result::fail("Couldn't restore the retained audio in the system temporary directory.");
-                output->flush();
-                if (output->getStatus().failed())
-                    return output->getStatus();
+                if (versionNumber < partialSessionVersion || record != audioRecordBaked || extension.isNotEmpty())
+                    return invalid;
+                source.bakedOnly = true;
+                missingOriginal |= 1u << (&slot - slots.data());
             }
-            std::unique_ptr<AudioFormatReader> reader(formats.createReaderFor(source.file));
-            if (!reader || reader->lengthInSamples <= 0 || reader->numChannels < 1 || reader->numChannels > 2
-                || (source.live && (!extension.equalsIgnoreCase(".wav") || !reader->usesFloatingPointData)))
-                return invalid;
+            else
+            {
+                if (!extension.startsWithChar('.') || extension.length() > 16
+                    || !extension.substring(1).containsOnly("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
+                    return invalid;
+                source.file = sourceDirectory == File{} ? scratch(extension)
+                    : sourceDirectory.getChildFile(Uuid().toString() + extension);
+                const auto sourceEnd = in.getPosition() + sourceBytes;
+                bool retained = false;
+                {
+                    auto output = source.file.createOutputStream();
+                    if (output && !output->failedToOpen() && transfer(in, *output, sourceBytes))
+                    {
+                        output->flush();
+                        retained = output->getStatus().wasOk();
+                    }
+                }
+                if (retained)
+                {
+                    reader.reset(formats.createReaderFor(source.file));
+                    if (!reader || reader->lengthInSamples <= 0 || reader->numChannels < 1 || reader->numChannels > 2
+                        || (source.live && (!extension.equalsIgnoreCase(".wav") || !reader->usesFloatingPointData)))
+                        return invalid;
+                }
+                else
+                {
+                    // The saved record is bounded and its source is separate from the
+                    // baked cycle. A full temp disk need not discard the whole bank.
+                    if (!in.setPosition(sourceEnd))
+                        return invalid;
+                    source.bakedOnly = true;
+                    if (record == audioRecordBaked)
+                        missingOriginal |= 1u << (&slot - slots.data());
+                }
+            }
 
             const auto cacheBytes = in.readInt64();
             slot.baked = record == audioRecordBaked;
@@ -1943,12 +2122,20 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
                 if (loaded.failed())
                     return loaded;
                 version->restoredOnset = version->audio.playhead.load();
-                const auto sourceDuration = reader->lengthInSamples / reader->sampleRate;
-                if (std::abs(sourceDuration - version->audio.sourceDuration) > 1.0 / reader->sampleRate)
-                    return invalid;
+                if (reader)
+                {
+                    const auto sourceDuration = reader->lengthInSamples / reader->sampleRate;
+                    if (std::abs(sourceDuration - version->audio.sourceDuration) > 1.0 / reader->sampleRate)
+                        return invalid;
+                }
             }
             else if (cacheBytes != 0)
                 return invalid;
+            else if (source.bakedOnly)
+            {
+                omitted |= 1u << (&slot - slots.data());
+                continue;
+            }
             version->restored = true;
             version->sourceRetained.store(true, std::memory_order_release);
             slot.version = std::move(version);
@@ -1997,6 +2184,18 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
                     }
                 }
             }
+        }
+        if (versionNumber >= partialSessionVersion)
+        {
+            if (settingsOnly || !enough(in, sizeof(int32)))
+                return invalid;
+            const auto persisted = static_cast<unsigned>(in.readInt());
+            if (persisted >= (1u << slotCount))
+                return invalid;
+            for (size_t i = 0; i < slots.size(); ++i)
+                if ((persisted & (1u << i)) && slots[i].version)
+                    return invalid;
+            omitted |= persisted;
         }
         return enough(in, sizeof(int32)) && in.readInt() == sessionTail && in.isExhausted()
             ? Result::ok() : invalid;
@@ -2072,6 +2271,8 @@ void LooperEngine::setHostedState(const void* data, int size, bool settingsOnly)
     }
     if (!settingsOnly)
     {
+        s.omittedSlots = omitted;
+        s.setHostWarning(omitted, missingOriginal);
         s.archiveDestination = File::isAbsolutePath(archivePrefix) ? File(archivePrefix) : File{};
         s.archiveSuspended = false;
         if (archiveEnabled)
@@ -2166,7 +2367,8 @@ void LooperEngine::archiveVersion(int index, const std::shared_ptr<Version>& ver
         return;
     }
     if (version->archivePrefix == s.archiveDestination && version->archiveLoop != File{}
-        && ((version->archiveLoop.existsAsFile() && version->source->archiveSource.existsAsFile())
+        && ((version->archiveLoop.existsAsFile()
+             && (version->source->bakedOnly || version->source->archiveSource.existsAsFile()))
             || version->archiveJobs.load() > 0))
         return;
     auto base = File{};
@@ -2198,13 +2400,14 @@ void LooperEngine::archiveVersion(int index, const std::shared_ptr<Version>& ver
     }
     const bool loopAlreadyWritten = recovering && loop.existsAsFile();
     auto& source = *version->source;
-    const auto newSource = source.archivePrefix != s.archiveDestination || source.archiveSource == File{};
+    const auto newSource = !source.bakedOnly
+        && (source.archivePrefix != s.archiveDestination || source.archiveSource == File{});
     if (newSource)
     {
         source.archivePrefix = s.archiveDestination;
         source.archiveSource = File(base.getFullPathName() + " - source.wav");
     }
-    const auto dry = source.archiveSource;
+    const auto dry = source.bakedOnly ? File{} : source.archiveSource;
     version->archivePrefix = s.archiveDestination;
     version->archiveLoop = loop;
 
@@ -2251,7 +2454,7 @@ void LooperEngine::archiveVersion(int index, const std::shared_ptr<Version>& ver
         while (!queued.sourceRetained.load(std::memory_order_acquire)
                && !queued.finished.load(std::memory_order_acquire) && !state->stopping.load())
             Thread::sleep(5);
-        if (newSource || !dry.existsAsFile())
+        if (dry != File{} && (newSource || !dry.existsAsFile()))
             original->result = queued.sourceRetained.load(std::memory_order_acquire)
                 ? publishNew(dry, [&](const File& staged) { return writeOriginal(*queued.source, staged); })
                 : Result::fail("Source was not retained");
@@ -2307,7 +2510,8 @@ void LooperEngine::scheduleAutosaveEdit(int index)
         for (const auto& version : s.versions)
             if (version.get() == active)
                 candidate = version;
-    if (!candidate || (!slot.archiveEditSource && candidate->settings == slot.settings))
+    if (!candidate || candidate->source->bakedOnly
+        || (!slot.archiveEditSource && candidate->settings == slot.settings))
         return;
     slot.archiveEditSource = candidate;
     slot.archiveEditSettings = slot.settings;
@@ -2477,6 +2681,7 @@ LooperEngine::View LooperEngine::view(int index)
         return result;
     result.name = show->source->name;
     result.captured = show->source->live;
+    result.sourceAvailable = !show->source->bakedOnly;
     auto& audio = show->audio;
     auto available = audio.available.load(std::memory_order_acquire);
     if (available > 0)
@@ -2499,7 +2704,9 @@ LooperEngine::View LooperEngine::view(int index)
 String LooperEngine::status() const
 {
     const ScopedLock lock(state->messageLock);
-    return state->message;
+    if (state->hostWarning.isEmpty())
+        return state->message;
+    return state->message.isEmpty() ? state->hostWarning : state->hostWarning + ". " + state->message;
 }
 
 std::array<float, 2> LooperEngine::inputMeter() const

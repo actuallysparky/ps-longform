@@ -83,6 +83,7 @@ public:
     void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override
     {
         juce::ScopedNoDenormals avoidDenormals;
+        engine.setOfflineRendering(isNonRealtime());
         engine.processHosted(audio.getArrayOfReadPointers(), audio.getArrayOfWritePointers(), audio.getNumSamples());
     }
 

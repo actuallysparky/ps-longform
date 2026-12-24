@@ -903,13 +903,17 @@ public:
             g.fillRoundedRectangle (badge.toFloat(), 10);
             drawTextFit (g, state, badge, mint, 12, Justification::centred);
         }
+        const auto sourceLabel = ! shown.sourceAvailable ? "   ·   LOOP ONLY"
+                               : shown.captured ? "   ·   LIVE INPUT" : "   ·   AUDIO FILE";
         drawTextFit (g, "SLOT " + slotNumber (selected)
-                 + (shown.sourceSeconds > 0 ? (shown.captured ? String::fromUTF8 ("   ·   LIVE INPUT") : String::fromUTF8 ("   ·   AUDIO FILE")) : String()),
+                 + (shown.sourceSeconds > 0 ? String::fromUTF8 (sourceLabel) : String()),
               heading, subtle, 12, Justification::centredLeft, true);
         drawTextFit (g, shown.name.isNotEmpty() ? shown.name : "Empty", sourceTitle, ink, 32, Justification::centredLeft, true);
         drawTextFit (g, "Audio settings", inspectorTitle, ink, 21, Justification::centredLeft, true);
         drawTextFit (g, "Apply edits", modeLabel, subtle, 12);
-        if (shown.pending && ! templateMode)
+        if (! templateMode && shown.playing && ! shown.sourceAvailable)
+            drawTextFit (g, "Original unavailable", pendingArea, coral, 12);
+        else if (shown.pending && ! templateMode)
             drawTextFit (g, "Pending edits", pendingArea, coral, 12);
         auto seamHeading = seamPanel.reduced (13, 8).removeFromTop (26).withTrimmedRight (125);
         drawTextFit (g, "Loop crossfade", seamHeading.removeFromLeft (132), ink, 15, Justification::centredLeft, true);
@@ -1659,7 +1663,7 @@ private:
         live.setToggleState (shown.live, dontSendNotification);
         hold.setEnabled (! templateMode);
         live.setEnabled (! templateMode);
-        reprocess.setEnabled (! templateMode && shown.sourceSeconds > 0);
+        reprocess.setEnabled (! templateMode && shown.sourceAvailable && shown.sourceSeconds > 0);
         save.setEnabled (shown.playing);
         clear.setEnabled (shown.playing || shown.busy);
         window.set (shown.window);

@@ -25,6 +25,22 @@ struct EngineTestAccess
     static void stopDevice(LooperEngine& engine) { engine.audioDeviceStopped(); }
 
     static int captureJobs(const LooperEngine& engine) { return engine.captureJobsForTest(); }
+
+    static juce::File retainedSource(const LooperEngine& engine, int index)
+    {
+        return engine.retainedSourceForTest(index);
+    }
+
+    static void saveWithBudget(LooperEngine& engine, juce::MemoryBlock& state, juce::int64 bytes)
+    {
+        engine.getHostedStateWithBudget(state, false, bytes);
+    }
+
+    static void restoreWithUnavailableStorage(LooperEngine& engine, const juce::MemoryBlock& state,
+                                              const juce::File& nonDirectory)
+    {
+        engine.restoreHostedState(state.getData(), static_cast<int>(state.getSize()), false, nonDirectory);
+    }
 };
 
 namespace
@@ -737,6 +753,137 @@ void hostedFileRoundTrip(Fixtures& fixture)
     std::puts("PASS opt-in settings across launches, opt-out, and Live Set precedence");
 }
 
+void partialHostSnapshots(Fixtures& fixture)
+{
+    LooperEngine engine(false);
+    AudioBuffer<float> audio(2, 256);
+    const auto prepare = [&](LooperEngine& target)
+    {
+        target.prepareHosted(rate, audio.getNumSamples(), 2, 2);
+    };
+    const auto pump = [&](LooperEngine& target)
+    {
+        audio.clear();
+        target.processHosted(audio.getArrayOfReadPointers(), audio.getArrayOfWritePointers(), audio.getNumSamples());
+    };
+    const auto ready = [](LooperEngine& target, int omitted)
+    {
+        for (int i = 0; i < 10; ++i)
+        {
+            const auto view = target.view(i);
+            if (view.busy || view.playing != (i != omitted))
+                return false;
+        }
+        return true;
+    };
+    prepare(engine);
+    const auto small = fixture.signal("partial bank small", 720, 1);
+    const auto large = fixture.signal("partial bank large", 12000, 2);
+    RenderSettings settings;
+    settings.fft = 0.3;
+    engine.edit(-1, settings);
+    engine.setMaster(-15);
+    engine.setInputMonitoring(false);
+    engine.setHostedShortcutsEnabled(false);
+    engine.select(1);
+    for (int i = 0; i < 10; ++i)
+    {
+        engine.setLevel(i, -2.0f * i);
+        engine.setFades(i, 0, 0);
+        engine.load(i, i == 1 ? large : small);
+    }
+    waitFor([&] { return ready(engine, -1); }, [&] { pump(engine); }, "Prepare all ten slots for state failure tests");
+    auto held = settings;
+    held.stretch = 5;
+    engine.edit(1, held);
+    const auto assertControls = [&](LooperEngine& target)
+    {
+        insist(target.selectedSlot() == 1 && target.masterDecibels() == -15 && !target.inputMonitoring()
+                   && !target.hostedShortcutsEnabled() && target.view(1).settings == held,
+               "A partial snapshot preserves global and pending Hold settings");
+        for (int i = 0; i < 10; ++i)
+            insist(target.view(i).levelDb == -2.0f * i, "A partial snapshot preserves every slot level");
+    };
+    {
+        MemoryBlock limited;
+        EngineTestAccess::saveWithBudget(engine, limited, small.getSize() * 9);
+        LooperEngine restored(false);
+        restored.setHostedState(limited.getData(), static_cast<int>(limited.getSize()));
+        assertControls(restored);
+        prepare(restored);
+        waitFor([&] { return ready(restored, 1); }, [&] { pump(restored); },
+                "An oversized slot leaves enough room for smaller later sources");
+        insist(restored.status().contains("Slot 2") && restored.status().containsIgnoreCase("omitted"),
+               "An omitted slot is identified after restoration");
+    }
+    {
+        MemoryBlock controlsOnly;
+        EngineTestAccess::saveWithBudget(engine, controlsOnly, 0);
+        LooperEngine restored(false);
+        restored.setHostedState(controlsOnly.getData(), static_cast<int>(controlsOnly.getSize()));
+        assertControls(restored);
+        insist(restored.status().containsIgnoreCase("omitted"), "An exhausted budget reports omitted slots");
+        for (int i = 0; i < 10; ++i)
+            insist(!restored.view(i).playing && !restored.view(i).busy,
+                   "With no audio budget, the controls restore without invalid audio records");
+    }
+    {
+        MemoryBlock saved;
+        engine.getHostedState(saved);
+        LooperEngine restored(false);
+        // A regular file cannot contain the temporary files needed for retained originals.
+        EngineTestAccess::restoreWithUnavailableStorage(restored, saved, small);
+        assertControls(restored);
+        prepare(restored);
+        waitFor([&] { return ready(restored, -1); }, [&] { pump(restored); },
+                "Restore baked cycles with no writable source directory");
+        for (int i = 0; i < 10; ++i)
+            insist(!restored.view(i).sourceAvailable, "A failed source write leaves the baked loop playable");
+        insist(restored.status().containsIgnoreCase("original"), "Unavailable source storage is reported");
+    }
+    const auto exportBank = [&](LooperEngine& target, const String& label)
+    {
+        std::array<File, 10> files;
+        for (int i = 0; i < 10; ++i)
+        {
+            files[i] = fixture.path(label + String(i));
+            target.save(target.pin(i), files[i], {});
+        }
+        waitFor([&] { return !target.hasPendingExports(); }, [&] { pump(target); }, "Export all partial-bank cycles");
+        return files;
+    };
+    const auto before = exportBank(engine, "pre-loss cycle ");
+    const auto retained = EngineTestAccess::retainedSource(engine, 1);
+    insist(retained != large && retained.existsAsFile() && retained.deleteFile(), "Remove only slot 2's test scratch source");
+    MemoryBlock degraded;
+    engine.getHostedState(degraded);
+    insist(engine.status().contains("Slot 2") && engine.status().containsIgnoreCase("original"),
+           "The save warning identifies the missing original");
+    LooperEngine restored(false);
+    restored.setHostedState(degraded.getData(), static_cast<int>(degraded.getSize()));
+    assertControls(restored);
+    prepare(restored);
+    waitFor([&] { return ready(restored, -1); }, [&] { pump(restored); }, "Reopen the bank with a baked-only slot");
+    insist(!restored.view(1).sourceAvailable && restored.view(1).pending, "The recovered cycle retains unapplied edits");
+    const auto after = exportBank(restored, "post-loss cycle ");
+    for (int i = 0; i < 10; ++i)
+        insist(sameAudio(*fixture.reader(before[i]), *fixture.reader(after[i])),
+               "A missing original preserves the exact baked audio in slot " + String((i + 1) % 10));
+    insist(restored.status().contains("Slot 2") && restored.status().containsIgnoreCase("original"),
+           "The degraded-state warning survives later successful exports");
+    restored.reprocess(1);
+    insist(restored.view(1).playing && !restored.view(1).busy, "Reprocessing without an original preserves playback");
+    MemoryBlock again;
+    restored.getHostedState(again);
+    LooperEngine reopened(false);
+    reopened.setHostedState(again.getData(), static_cast<int>(again.getSize()));
+    assertControls(reopened);
+    prepare(reopened);
+    waitFor([&] { return ready(reopened, -1); }, [&] { pump(reopened); }, "Save and reopen a baked-only bank again");
+    insist(!reopened.view(1).sourceAvailable, "A second save preserves the baked-only state");
+    std::puts("PASS partial host state preserves controls, nine healthy originals and every available baked cycle");
+}
+
 File archivedWav(const File& prefix, int slot, int index, const String& kind)
 {
     return prefix.getSiblingFile(prefix.getFileName() + " - #" + String(slot) + "-"
@@ -1305,6 +1452,128 @@ void captureCase(Fixtures& fixture)
     std::puts("PASS dry WAV matches both input channels exactly at the event timestamp under render load");
 }
 
+void rapidReplacementWithLongFades()
+{
+    LooperEngine engine(false);
+    engine.startSyntheticDevice(rate, 2);
+    AudioBuffer<float> input(2, 256), output(2, 256);
+    int frames = 0;
+    const auto epoch = Time::getMillisecondCounterHiRes() * 0.001 - 1.0;
+    const auto pump = [&]
+    {
+        for (int channel = 0; channel < 2; ++channel)
+            for (int i = 0; i < input.getNumSamples(); ++i)
+                input.setSample(channel, i, Fixtures::fixtureValue(channel, frames + i));
+        frames += input.getNumSamples();
+        engine.pumpSyntheticInput(input, output, epoch + frames / rate);
+    };
+    while (frames < 4800)
+        pump();
+    RenderSettings settings;
+    settings.fft = 0.3;
+    engine.setWindow(0, 0.1);
+    engine.setFades(0, 0, 30);
+    for (int take = 0; take < 12; ++take)
+    {
+        settings.stretch = 2 + take;
+        if (take == 6)
+            engine.setLive(0, true);
+        engine.edit(0, settings);
+        if (take < 6)
+            engine.capture(0, epoch + (frames - 0.25) / rate);
+        const auto settled = [&]
+        {
+            const auto view = engine.view(0);
+            return view.playing && !view.pending && !view.busy
+                && std::abs(view.nominalSeconds - 0.1 * settings.stretch) < 1.0 / rate;
+        };
+        waitFor(settled, pump, "Long fades must not stall replacement " + String(take + 1), 2000);
+        insist(frames < 30 * rate, "All replacements became audible before the first long fade could finish");
+    }
+    engine.clear(0);
+    pump();
+    insist(!engine.view(0).playing, "Clear removes the active voice after repeated replacement");
+    std::puts("PASS six captures and six Live renders replace one slot during a 30-second exit fade");
+}
+
+void captureAcrossBlockBoundary(Fixtures& fixture)
+{
+    constexpr double deviceRate = 44100;
+    constexpr int preceding = 4410;
+    for (const int block : {512, 2048, 4096})
+    {
+        LooperEngine engine(false);
+        engine.startSyntheticDevice(deviceRate, 2);
+        RenderSettings settings;
+        settings.fft = 0.3;
+        engine.edit(0, settings);
+        engine.setFades(0, 0, 0);
+        engine.setWindow(0, 0.1);
+        AudioBuffer<float> input(2, block), output(2, block);
+        int frames = 0;
+        const auto epoch = Time::getMillisecondCounterHiRes() * 0.001 - 1.0;
+        const auto pump = [&]
+        {
+            for (int channel = 0; channel < 2; ++channel)
+                for (int i = 0; i < block; ++i)
+                    input.setSample(channel, i, Fixtures::fixtureValue(channel, frames + i, deviceRate));
+            frames += block;
+            engine.pumpSyntheticInput(input, output, epoch + frames / deviceRate);
+        };
+        while (frames < preceding)
+            pump();
+        for (const int position : {1, block / 2, block - 1})
+        {
+            const int triggerFrame = frames + position;
+            engine.capture(0, epoch + (triggerFrame - 0.25) / deviceRate);
+            // The block containing the trigger has not reached Core Audio yet.
+            // At 4096 frames, early triggers wait longer than the former 60 ms limit.
+            Thread::sleep(static_cast<int>((block - position) * 1000 / deviceRate));
+            pump();
+            waitFor([&] { return engine.view(0).playing && !engine.view(0).busy; }, pump,
+                    "Capture inside a delayed " + String(block) + "-frame block", 3000);
+            const auto name = "delayed block " + String(block) + "-" + String(position);
+            const auto dry = fixture.path(name + " source");
+            engine.save(engine.pin(0), fixture.path(name), dry);
+            waitFor([&] { return !engine.hasPendingExports(); }, pump, "Export delayed capture");
+            auto reader = fixture.reader(dry);
+            insist(reader->sampleRate == deviceRate && reader->lengthInSamples == preceding,
+                   "Delayed capture retains the native rate and full window");
+            AudioBuffer<float> samples(2, preceding);
+            insist(reader->read(samples.getArrayOfWritePointers(), 2, 0, preceding), "Read delayed capture");
+            for (int channel = 0; channel < 2; ++channel)
+                for (int i = 0; i < preceding; ++i)
+                    insist(samples.getSample(channel, i)
+                               == Fixtures::fixtureValue(channel, triggerFrame - preceding + i, deviceRate),
+                           "Delayed capture ends at the trigger frame");
+            if (block == 4096 && position == 1)
+            {
+                insist(EngineTestAccess::retainedSource(engine, 0) == File{}, "The short capture is retained in memory");
+                MemoryBlock saved;
+                engine.getHostedState(saved);
+                insist(EngineTestAccess::retainedSource(engine, 0) == File{}, "Saving does not require a retained scratch WAV");
+                LooperEngine restored(false);
+                restored.setHostedState(saved.getData(), static_cast<int>(saved.getSize()));
+                restored.prepareHosted(deviceRate, block, 2, 2);
+                const auto play = [&]
+                {
+                    output.clear();
+                    restored.processHosted(output.getArrayOfReadPointers(), output.getArrayOfWritePointers(), block);
+                };
+                waitFor([&] { return restored.view(0).playing && !restored.view(0).busy; }, play,
+                        "Restore an in-memory dry recording from the host state");
+                const auto restoredDry = fixture.path("restored in-memory original");
+                restored.save(restored.pin(0), fixture.path("restored in-memory cycle"), restoredDry);
+                waitFor([&] { return !restored.hasPendingExports(); }, play, "Export restored dry original");
+                insist(sameAudio(*reader, *fixture.reader(restoredDry)), "Host snapshot preserves every dry sample");
+            }
+            engine.clear(0);
+            pump();
+        }
+    }
+    std::puts("PASS delayed 512, 2048 and 4096-frame captures retain exact trigger-aligned stereo WAVs");
+}
+
 void captureGap(Fixtures& fixture)
 {
     LooperEngine engine(false);
@@ -1552,6 +1821,7 @@ int runLooperTests()
         clearShortcuts();
         bankCases(fixtures);
         hostedFileRoundTrip(fixtures);
+        partialHostSnapshots(fixtures);
         autosaveSession(fixtures);
         autosaveSupersededCapture(fixtures);
         autosaveHostedStateAndCollisions(fixtures);
@@ -1559,6 +1829,8 @@ int runLooperTests()
         independentPlaybackAndTemplate(fixtures);
         inputPreferenceRoundTrip();
         captureCase(fixtures);
+        captureAcrossBlockBoundary(fixtures);
+        rapidReplacementWithLongFades();
         captureGap(fixtures);
         progressiveSaveSurvivesClear(fixtures);
         capturePerformance();

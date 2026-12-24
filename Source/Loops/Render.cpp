@@ -368,6 +368,17 @@ bool RenderAudio::sample(int64_t frame, float& left, float& right) const noexcep
     return frame >= 0 && frame < available.load(std::memory_order_acquire) && acquirePage(frame, left, right);
 }
 
+// Offline hosts can process faster than the read-ahead worker. The mapping stays
+// alive for the voice, and only the published prefix is safe to read.
+bool RenderAudio::offlineSample(int64_t frame, float& left, float& right) const noexcept
+{
+    if (frame < 0 || frame >= available.load(std::memory_order_acquire))
+        return false;
+    left = samples[2 * frame];
+    right = samples[2 * frame + 1];
+    return true;
+}
+
 int64_t RenderAudio::cycleFrames() const noexcept
 {
     const auto overlap = overlapFrames.load(std::memory_order_acquire);
